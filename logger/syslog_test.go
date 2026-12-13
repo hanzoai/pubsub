@@ -35,7 +35,7 @@ var serverFQN string
 // down with it:
 //
 //	error connecting to syslog: "Unix syslog delivery error"
-//	FAIL	github.com/hanzoai/pubsub/logger	0.006s
+//	FAIL	hanzo.ai/pubsub/logger	0.006s
 //
 // The remote tests below need no daemon; they dial a listener they start
 // themselves, so only the two local ones are guarded.

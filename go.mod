@@ -1,24 +1,29 @@
-module github.com/hanzoai/pubsub
+module hanzo.ai/pubsub
 
 go 1.27.1
 
 require (
-	github.com/antithesishq/antithesis-sdk-go v0.7.0
+	github.com/antithesishq/antithesis-sdk-go v0.7.2-default-no-op
 	github.com/google/go-tpm v0.9.8
-	github.com/hanzoai/pubsub-go v1.53.0
-	github.com/klauspost/compress v1.18.6
+	// The hanzos3 fork of highwayhash, same code as the upstream v1.0.4 it
+	// replaces, with the module path renamed so nothing here depends on minio.
+	// (This note used to explain an upstream pin waiting on minio/highwayhash#29;
+	// that PR is in v1.0.4, so the explanation had already outlived the pin.)
+	github.com/hanzos3/highwayhash v1.0.5
+	github.com/klauspost/compress v1.19.0
 	github.com/luxfi/age v1.6.0
 	github.com/luxfi/consensus v1.36.81
 	github.com/luxfi/zap v1.2.6
 	github.com/luxfi/zapdb v1.10.6
-	github.com/nats-io/jwt/v2 v2.8.1
-	github.com/nats-io/nats-server/v2 v2.12.3
-	github.com/nats-io/nats.go v1.50.0
-	github.com/nats-io/nkeys v0.4.15
+	github.com/nats-io/jwt/v2 v2.8.2
+	github.com/nats-io/nats-server/v2 v2.14.4
+	github.com/nats-io/nats.go v1.51.0
+	github.com/nats-io/nkeys v0.4.16
 	github.com/nats-io/nuid v1.0.1
-	golang.org/x/crypto v0.52.0
-	golang.org/x/sys v0.45.0
+	golang.org/x/crypto v0.54.0
+	golang.org/x/sys v0.47.0
 	golang.org/x/time v0.15.0
+	hanzo.ai/pubsub-go v1.53.1
 )
 
 require (
@@ -93,19 +98,13 @@ require (
 	go.uber.org/mock v0.6.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.4 // indirect
 	golang.org/x/exp v0.0.0-20260529124908-c761662dc8c9 // indirect
-	golang.org/x/mod v0.36.0 // indirect
-	golang.org/x/net v0.55.0 // indirect
-	golang.org/x/sync v0.20.0 // indirect
-	golang.org/x/text v0.37.0 // indirect
-	golang.org/x/tools v0.45.0 // indirect
+	golang.org/x/mod v0.37.0 // indirect
+	golang.org/x/net v0.56.0 // indirect
+	golang.org/x/sync v0.22.0 // indirect
+	golang.org/x/text v0.40.0 // indirect
+	golang.org/x/tools v0.47.0 // indirect
 	gonum.org/v1/gonum v0.17.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-// The hanzos3 fork of highwayhash, same code as the upstream v1.0.4 it
-// replaces, with the module path renamed so nothing here depends on minio.
-// (This note used to explain an upstream pin waiting on minio/highwayhash#29;
-// that PR is in v1.0.4, so the explanation had already outlived the pin.)
-require github.com/hanzos3/highwayhash v1.0.5

@@ -28,7 +28,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 // readyTimeout bounds how long Open waits for the NATS accept loop before

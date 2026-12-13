@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/internal/testhelper"
-	"github.com/hanzoai/pubsub/logger"
+	"hanzo.ai/pubsub/internal/testhelper"
+	"hanzo.ai/pubsub/logger"
 )
 
 func TestSetLogger(t *testing.T) {

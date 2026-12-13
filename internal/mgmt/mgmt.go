@@ -20,11 +20,11 @@ import (
 	"time"
 
 	"github.com/luxfi/zap"
-	"github.com/hanzoai/pubsub/internal/consensus"
-	"github.com/hanzoai/pubsub/internal/store"
-	"github.com/hanzoai/pubsub/server"
-	"github.com/hanzoai/pubsub-go"
-	"github.com/hanzoai/pubsub-go/jetstream"
+	"hanzo.ai/pubsub/internal/consensus"
+	"hanzo.ai/pubsub/internal/store"
+	"hanzo.ai/pubsub/server"
+	"hanzo.ai/pubsub-go"
+	"hanzo.ai/pubsub-go/jetstream"
 )
 
 // ZAP opcodes for control plane operations.

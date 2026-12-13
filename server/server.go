@@ -47,7 +47,7 @@ import (
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/logger"
+	"hanzo.ai/pubsub/logger"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
 )

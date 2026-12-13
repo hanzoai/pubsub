@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 func doAuthConnect(t tLogger, c net.Conn, token, user, pass string) {

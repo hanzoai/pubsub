@@ -45,9 +45,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/s2"
-	"github.com/hanzoai/pubsub/server/ats"
-	"github.com/hanzoai/pubsub/server/avl"
-	"github.com/hanzoai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/ats"
+	"hanzo.ai/pubsub/server/avl"
+	"hanzo.ai/pubsub/server/gsl"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 )

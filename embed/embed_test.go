@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	nats "github.com/hanzoai/pubsub-go"
-	"github.com/hanzoai/pubsub-go/jetstream"
+	nats "hanzo.ai/pubsub-go"
+	"hanzo.ai/pubsub-go/jetstream"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 // TestOpenServesCoreAndJetStream proves the embedded server accepts a client,

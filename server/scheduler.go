@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hanzoai/pubsub/server/thw"
+	"hanzo.ai/pubsub/server/thw"
 )
 
 // Error for when we try to decode a binary-encoded message schedule with an unknown version number.

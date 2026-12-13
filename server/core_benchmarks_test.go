@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/internal/fastrand"
+	"hanzo.ai/pubsub/internal/fastrand"
 	"github.com/nats-io/nats.go"
 )
 

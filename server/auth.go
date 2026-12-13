@@ -31,7 +31,7 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/internal/ldap"
+	"hanzo.ai/pubsub/internal/ldap"
 	"github.com/nats-io/nkeys"
 	"golang.org/x/crypto/bcrypt"
 )

@@ -28,9 +28,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 
-	srvlog "github.com/hanzoai/pubsub/logger"
+	srvlog "hanzo.ai/pubsub/logger"
 )
 
 // So we can pass tests and benchmarks..

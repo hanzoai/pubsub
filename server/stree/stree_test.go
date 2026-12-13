@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/gsl"
 )
 
 // Print Results: go test -v  --args --results

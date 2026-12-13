@@ -39,7 +39,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/time/rate"
 
-	"github.com/hanzoai/pubsub/internal/antithesis"
+	"hanzo.ai/pubsub/internal/antithesis"
 )
 
 // Support functions

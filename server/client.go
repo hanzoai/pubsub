@@ -39,7 +39,7 @@ import (
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/internal/fastrand"
+	"hanzo.ai/pubsub/internal/fastrand"
 )
 
 // Type of client connection.

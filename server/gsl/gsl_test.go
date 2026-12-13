@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzoai/pubsub/internal/antithesis"
+	"hanzo.ai/pubsub/internal/antithesis"
 )
 
 func TestGenericSublistInit(t *testing.T) {

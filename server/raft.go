@@ -31,7 +31,7 @@ import (
 	"time"
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
-	"github.com/hanzoai/pubsub/internal/fastrand"
+	"hanzo.ai/pubsub/internal/fastrand"
 
 	"github.com/hanzos3/highwayhash"
 )

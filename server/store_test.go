@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/gsl"
 )
 
 func testAllStoreAllPermutations(t *testing.T, compressionAndEncryption bool, cfg StreamConfig, fn func(t *testing.T, fs StreamStore)) {

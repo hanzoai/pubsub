@@ -36,9 +36,9 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/conf"
-	"github.com/hanzoai/pubsub/server/certidp"
-	"github.com/hanzoai/pubsub/server/certstore"
+	"hanzo.ai/pubsub/conf"
+	"hanzo.ai/pubsub/server/certidp"
+	"hanzo.ai/pubsub/server/certstore"
 	"github.com/nats-io/nkeys"
 )
 

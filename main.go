@@ -23,10 +23,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/hanzoai/pubsub/internal/consensus"
-	"github.com/hanzoai/pubsub/internal/mgmt"
-	"github.com/hanzoai/pubsub/internal/store"
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/internal/consensus"
+	"hanzo.ai/pubsub/internal/mgmt"
+	"hanzo.ai/pubsub/internal/store"
+	"hanzo.ai/pubsub/server"
 )
 
 var usageStr = `

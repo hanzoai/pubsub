@@ -16,7 +16,7 @@ package stree
 import (
 	"testing"
 
-	"github.com/hanzoai/pubsub/internal/antithesis"
+	"hanzo.ai/pubsub/internal/antithesis"
 )
 
 func require_True(t testing.TB, b bool) {

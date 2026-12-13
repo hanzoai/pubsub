@@ -33,8 +33,8 @@ import (
 
 	"golang.org/x/crypto/ocsp"
 
-	"github.com/hanzoai/pubsub/server/certidp"
-	"github.com/hanzoai/pubsub/server/certstore"
+	"hanzo.ai/pubsub/server/certidp"
+	"hanzo.ai/pubsub/server/certstore"
 )
 
 const (

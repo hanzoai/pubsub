@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 func runSeedServer(t *testing.T) (*server.Server, *server.Options) {

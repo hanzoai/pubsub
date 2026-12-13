@@ -20,7 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	srvlog "github.com/hanzoai/pubsub/logger"
+	srvlog "hanzo.ai/pubsub/logger"
 )
 
 // Logger interface of the NATS Server

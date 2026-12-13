@@ -34,8 +34,8 @@ import (
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/server/certidp"
-	"github.com/hanzoai/pubsub/server/pse"
+	"hanzo.ai/pubsub/server/certidp"
+	"hanzo.ai/pubsub/server/pse"
 )
 
 const (
