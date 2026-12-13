@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	. "github.com/hanzoai/pubsub/internal/ocsp"
-	"github.com/hanzoai/pubsub/server"
+	. "hanzo.ai/pubsub/internal/ocsp"
+	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/crypto/ocsp"
 )

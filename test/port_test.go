@@ -18,7 +18,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 func TestResolveRandomPort(t *testing.T) {

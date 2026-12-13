@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 // Helper function to check that a cluster is formed

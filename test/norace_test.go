@@ -30,7 +30,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 )

@@ -30,7 +30,7 @@ import (
 	"github.com/klauspost/compress/s2"
 	"golang.org/x/crypto/ocsp"
 
-	"github.com/hanzoai/pubsub/server/certidp"
+	"hanzo.ai/pubsub/server/certidp"
 )
 
 const (

@@ -41,8 +41,8 @@ import (
 	jwt "github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 
-	"github.com/hanzoai/pubsub/internal/fastrand"
-	"github.com/hanzoai/pubsub/internal/testhelper"
+	"hanzo.ai/pubsub/internal/fastrand"
+	"hanzo.ai/pubsub/internal/testhelper"
 )
 
 type captureLeafNodeRandomIPLogger struct {

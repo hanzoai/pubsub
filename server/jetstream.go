@@ -31,9 +31,9 @@ import (
 	"time"
 
 	"github.com/hanzos3/highwayhash"
-	"github.com/hanzoai/pubsub/server/gsl"
-	"github.com/hanzoai/pubsub/server/sysmem"
-	"github.com/hanzoai/pubsub/server/tpm"
+	"hanzo.ai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/sysmem"
+	"hanzo.ai/pubsub/server/tpm"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
 )

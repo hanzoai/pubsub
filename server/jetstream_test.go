@@ -41,7 +41,7 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/server/sysmem"
+	"hanzo.ai/pubsub/server/sysmem"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"

@@ -31,8 +31,8 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/logger"
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/logger"
+	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"

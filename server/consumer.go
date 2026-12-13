@@ -32,8 +32,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzoai/pubsub/server/avl"
-	"github.com/hanzoai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/avl"
+	"hanzo.ai/pubsub/server/gsl"
 	"github.com/nats-io/nuid"
 	"golang.org/x/time/rate"
 )

@@ -27,7 +27,7 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 )

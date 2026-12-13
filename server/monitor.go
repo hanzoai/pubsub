@@ -41,7 +41,7 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"github.com/hanzoai/pubsub/server/pse"
+	"hanzo.ai/pubsub/server/pse"
 )
 
 // Connz represents detailed information on current client connections.

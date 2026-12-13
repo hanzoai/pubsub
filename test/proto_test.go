@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 const PROTO_TEST_PORT = 9922

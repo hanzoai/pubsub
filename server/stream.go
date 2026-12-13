@@ -35,7 +35,7 @@ import (
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/klauspost/compress/s2"
-	"github.com/hanzoai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/gsl"
 	"github.com/nats-io/nuid"
 )
 

@@ -37,8 +37,8 @@ import (
 
 	"github.com/nats-io/nats.go"
 
-	"github.com/hanzoai/pubsub/internal/antithesis"
-	srvlog "github.com/hanzoai/pubsub/logger"
+	"hanzo.ai/pubsub/internal/antithesis"
+	srvlog "hanzo.ai/pubsub/logger"
 )
 
 func checkForErr(totalWait, sleepDur time.Duration, f func() error) error {

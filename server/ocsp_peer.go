@@ -23,7 +23,7 @@ import (
 
 	"golang.org/x/crypto/ocsp"
 
-	"github.com/hanzoai/pubsub/server/certidp"
+	"hanzo.ai/pubsub/server/certidp"
 )
 
 func parseOCSPPeer(v any) (pcfg *certidp.OCSPPeerConfig, retError error) {

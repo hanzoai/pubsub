@@ -23,8 +23,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/hanzoai/pubsub/server/avl"
-	"github.com/hanzoai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/avl"
+	"hanzo.ai/pubsub/server/gsl"
 )
 
 // StorageType determines how messages are stored for retention.

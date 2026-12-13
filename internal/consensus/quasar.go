@@ -21,7 +21,7 @@ import (
 	"github.com/luxfi/consensus/protocol/quasar"
 	"github.com/luxfi/zap"
 
-	"github.com/hanzoai/pubsub/internal/store"
+	"hanzo.ai/pubsub/internal/store"
 )
 
 // Type aliases to the upstream consensus quasar primitives.

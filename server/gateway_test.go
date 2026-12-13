@@ -31,12 +31,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/logger"
+	"hanzo.ai/pubsub/logger"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 	"golang.org/x/crypto/ocsp"
 
-	. "github.com/hanzoai/pubsub/internal/ocsp"
+	. "hanzo.ai/pubsub/internal/ocsp"
 )
 
 func init() {

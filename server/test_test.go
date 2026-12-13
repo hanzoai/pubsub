@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/pubsub/internal/antithesis"
+	"hanzo.ai/pubsub/internal/antithesis"
 )
 
 // DefaultTestOptions are default options for the unit tests.

@@ -22,11 +22,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/pubsub/server/ats"
-	"github.com/hanzoai/pubsub/server/avl"
-	"github.com/hanzoai/pubsub/server/gsl"
-	"github.com/hanzoai/pubsub/server/stree"
-	"github.com/hanzoai/pubsub/server/thw"
+	"hanzo.ai/pubsub/server/ats"
+	"hanzo.ai/pubsub/server/avl"
+	"hanzo.ai/pubsub/server/gsl"
+	"hanzo.ai/pubsub/server/stree"
+	"hanzo.ai/pubsub/server/thw"
 )
 
 // TODO(dlc) - This is a fairly simplistic approach but should do for now.

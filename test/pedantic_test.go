@@ -16,7 +16,7 @@ package test
 import (
 	"testing"
 
-	"github.com/hanzoai/pubsub/server"
+	"hanzo.ai/pubsub/server"
 )
 
 func runPedanticServer() *server.Server {
