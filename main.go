@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -141,7 +142,22 @@ func main() {
 		server.PrintTLSHelpAndDie)
 	if err != nil {
 		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
-	} else if opts.CheckConfig {
+	}
+	// The same policy must cover --test, startup and every reload.
+	native, suiteErr := nativeFleetMode()
+	if suiteErr != nil {
+		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, suiteErr))
+	}
+	if native || envBool("PUBSUB_PQ_TLS", false) || envBool("PUBSUB_PQ_TLS_STRICT", false) {
+		if native || envBool("PUBSUB_PQ_TLS_STRICT", true) {
+			if err := opts.SetTLSPolicy(requirePureBrokerTLS); err != nil {
+				server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
+			}
+		} else {
+			hardenServerPQTLS(opts, false)
+		}
+	}
+	if opts.CheckConfig {
 		fmt.Fprintf(os.Stderr, "%s: configuration file %s is valid (%s)\n", exe, opts.ConfigFile, opts.ConfigDigest())
 		os.Exit(0)
 	}
@@ -150,13 +166,6 @@ func main() {
 	// Can be explicitly disabled with --no-jetstream or config file.
 	if !opts.JetStream {
 		opts.JetStream = true
-	}
-
-	// Harden client, cluster, gateway, leafnode, websocket, and MQTT TLS configs
-	// onto Post-Quantum TLS 1.3 (ML-KEM-1024 + ML-DSA in strict pure-PQ mode).
-	if envBool("PUBSUB_PQ_TLS", false) || envBool("PUBSUB_PQ_TLS_STRICT", false) {
-		strictPQ := envBool("PUBSUB_PQ_TLS_STRICT", true)
-		hardenServerPQTLS(opts, strictPQ)
 	}
 
 	// Create the server with appropriate options.
@@ -249,6 +258,63 @@ func main() {
 	}
 
 	s.WaitForShutdown()
+}
+
+// requirePureBrokerTLS covers network clients and routes. An enabled
+// listener with no TLS block must fail before opening a socket.
+func requirePureBrokerTLS(o *server.Options) error {
+	if o.AllowNonTLS || o.TLSHandshakeFirstFallback != 0 || o.Websocket.NoTLS {
+		return fmt.Errorf("strict PubSub TLS forbids plaintext and handshake fallback")
+	}
+	if len(o.Gateway.Gateways) != 0 || len(o.LeafNode.Remotes) != 0 {
+		return fmt.Errorf("strict PubSub TLS does not support optional gateway or leaf remotes")
+	}
+	clustered := o.Cluster.Port != 0 || o.Cluster.ListenStr != "" || len(o.Routes) != 0 || o.RoutesStr != ""
+	for _, endpoint := range []struct {
+		name   string
+		active bool
+		cfg    *tls.Config
+	}{
+		{"client", true, o.TLSConfig},
+		{"cluster", clustered, o.Cluster.TLSConfig},
+		{"gateway", o.Gateway.Port != 0, o.Gateway.TLSConfig},
+		{"leaf", o.LeafNode.Port != 0, o.LeafNode.TLSConfig},
+		{"websocket", o.Websocket.Port != 0, o.Websocket.TLSConfig},
+		{"mqtt", o.MQTT.Port != 0, o.MQTT.TLSConfig},
+	} {
+		cfg := endpoint.cfg
+		if cfg == nil && !endpoint.active {
+			continue
+		}
+		if cfg == nil || len(cfg.Certificates) == 0 || cfg.ClientCAs == nil ||
+			cfg.InsecureSkipVerify || cfg.GetConfigForClient != nil || cfg.GetCertificate != nil {
+			return fmt.Errorf("strict %s TLS requires static certificates, a client CA and peer verification", endpoint.name)
+		}
+		if endpoint.name == "cluster" && cfg.RootCAs == nil {
+			return fmt.Errorf("strict cluster TLS requires route trust roots")
+		}
+		for _, pair := range cfg.Certificates {
+			if len(pair.Certificate) == 0 || pair.PrivateKey == nil {
+				return fmt.Errorf("strict %s TLS requires a key pair", endpoint.name)
+			}
+			for i, der := range pair.Certificate {
+				cert, err := x509.ParseCertificate(der)
+				if err != nil {
+					return fmt.Errorf("strict %s TLS: %w", endpoint.name, err)
+				}
+				if err := quasarha.VerifyPurePQChainEntry(cert, i); err != nil {
+					return fmt.Errorf("strict %s TLS: %w", endpoint.name, err)
+				}
+			}
+		}
+	}
+	o.TLSHandshakeFirst = true
+	if o.LeafNode.TLSConfig != nil {
+		o.LeafNode.TLSHandshakeFirst = true
+		o.LeafNode.TLSHandshakeFirstFallback = 0
+	}
+	hardenServerPQTLS(o, true)
+	return nil
 }
 
 func hardenServerPQTLS(opts *server.Options, strict bool) {
@@ -374,6 +440,24 @@ func startQuasarHA(s *server.Server, opts *server.Options, logger *slog.Logger) 
 		haCancel()
 		sup.Close()
 	}
+}
+
+// An explicitly configured fleet suite must never be silently ignored.
+// Standalone installations without this setting retain their broker options.
+func nativeFleetMode() (bool, error) {
+	suite, ok := os.LookupEnv("HANZO_PQ_CRYPTO_SUITE")
+	if !ok {
+		return false, nil
+	}
+	if strings.ToLower(strings.TrimSpace(suite)) != "mlkem1024-mldsa65" {
+		return false, fmt.Errorf("unsupported HANZO_PQ_CRYPTO_SUITE")
+	}
+	for _, key := range []string{"PUBSUB_PQ_TLS", "PUBSUB_PQ_TLS_STRICT"} {
+		if _, set := os.LookupEnv(key); set && !envBool(key, false) {
+			return false, fmt.Errorf("%s conflicts with the required native suite", key)
+		}
+	}
+	return true, nil
 }
 
 func envBool(key string, def bool) bool {

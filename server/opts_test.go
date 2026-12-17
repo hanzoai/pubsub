@@ -230,7 +230,7 @@ func TestTLSConfigFile(t *testing.T) {
 
 	// Test a curve preference from the config.
 	curves := []tls.CurveID{
-		tls.CurveP256,
+		tls.MLKEM1024,
 	}
 
 	// test on a file that  will load the curve preference defaults
@@ -246,7 +246,7 @@ func TestTLSConfigFile(t *testing.T) {
 	// Test specifying a single curve preference
 	opts, err = ProcessConfigFile("./configs/tls_curve_prefs.conf")
 	if err != nil {
-		t.Fatal("Did not receive an error from a unrecognized cipher.")
+		t.Fatalf("Cannot parse the native curve preference: %v", err)
 	}
 
 	if !reflect.DeepEqual(opts.TLSConfig.CurvePreferences, curves) {

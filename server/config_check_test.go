@@ -331,11 +331,24 @@ func TestConfigCheck(t *testing.T) {
 			errorPos:  7,
 		},
 		{
+			name: "reject P-256 in the TLS config",
+			config: `
+		tls = {
+		    curve_preferences: [
+			"CurveP256"
+		    ]
+		}
+		`,
+			err:       errors.New(`unrecognized curve preference CurveP256`),
+			errorLine: 4,
+			errorPos:  5,
+		},
+		{
 			name: "when using curve preferences in the TLS config",
 			config: `
 		tls = {
 		    curve_preferences: [
-			"CurveP256",
+			"MLKEM1024",
 			"CurveP384",
 			"CurveP521"
 		    ]

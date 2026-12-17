@@ -1516,6 +1516,11 @@ func (s *Server) reloadOptions(curOpts, newOpts *Options) error {
 	// applications starting NATS Server programmatically).
 	newOpts.CustomClientAuthentication = curOpts.CustomClientAuthentication
 	newOpts.CustomRouterAuthentication = curOpts.CustomRouterAuthentication
+	if curOpts.tlsPolicy != nil {
+		if err := newOpts.SetTLSPolicy(curOpts.tlsPolicy); err != nil {
+			return err
+		}
+	}
 
 	// Do the validation before checking for differences. We need to ensure
 	// that the new options are valid. Note that there are possible side

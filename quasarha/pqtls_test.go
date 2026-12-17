@@ -46,9 +46,14 @@ type testPKI struct {
 func newMLDSA65PKI(t *testing.T) *testPKI {
 	t.Helper()
 
-	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	return newMLDSAPKIWithIssuer(t, mldsa.MLDSA65())
+}
+
+func newMLDSAPKIWithIssuer(t *testing.T, issuer mldsa.Parameters) *testPKI {
+	t.Helper()
+	caKey, err := mldsa.GenerateKey(issuer)
 	if err != nil {
-		t.Fatalf("generate ML-DSA-65 CA key: %v", err)
+		t.Fatalf("generate ML-DSA CA key: %v", err)
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
@@ -61,11 +66,11 @@ func newMLDSA65PKI(t *testing.T) *testPKI {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
 	if err != nil {
-		t.Fatalf("create ML-DSA-65 CA cert: %v", err)
+		t.Fatalf("create ML-DSA CA cert: %v", err)
 	}
 	caCert, err := x509.ParseCertificate(caDER)
 	if err != nil {
-		t.Fatalf("parse ML-DSA-65 CA cert: %v", err)
+		t.Fatalf("parse ML-DSA CA cert: %v", err)
 	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 	pool := x509.NewCertPool()
@@ -288,8 +293,10 @@ func TestPurePQRejectsClassicalP256Cert(t *testing.T) {
 	t.Run("pure_pq_server_with_p256_local_cert_fails_closed", func(t *testing.T) {
 		srvCfg := PurePQTLSConfig(&tls.Config{
 			Certificates: []tls.Certificate{p256Server},
+			ClientCAs:    pki.caPool,
 		})
 		cliCfg := &tls.Config{
+			Certificates:     []tls.Certificate{pki.clientCert},
 			MinVersion:       tls.VersionTLS13,
 			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 			RootCAs:          pki.caPool,
@@ -647,5 +654,89 @@ func TestPQProxyEndToEndAndFailClosed(t *testing.T) {
 		if rerr == nil && n > 0 {
 			t.Fatalf("expected demoted proxy to close connection fail-closed, but got %d bytes", n)
 		}
+	}
+}
+
+func TestStrictMLDSA65AndClientAuth(t *testing.T) {
+	pki := newMLDSA65PKI(t)
+	srv := PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+	})
+	if srv.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatal("strict listener must verify client certificates")
+	}
+	client := &tls.Config{RootCAs: pki.caPool, ServerName: "localhost", CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
+	if _, _, sErr, _ := runTLSHandshake(t, srv, client); sErr == nil {
+		t.Fatal("accepted anonymous client")
+	}
+	for _, param := range []mldsa.Parameters{mldsa.MLDSA44(), mldsa.MLDSA87()} {
+		bad, _, _ := issueLeafCert(t, pki.caCert, pki.caKey, "wrong-parameter", func() (crypto.Signer, error) {
+			return mldsa.GenerateKey(param)
+		}, 33, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+		if bad.Leaf.SignatureAlgorithm != x509.MLDSA65 || !errors.Is(VerifyPurePQCert(bad.Leaf), ErrClassicalCryptoRejected) {
+			t.Fatal("wrong key parameter accepted under ML-DSA-65 issuer")
+		}
+		client.Certificates = []tls.Certificate{bad}
+		if _, _, sErr, _ := runTLSHandshake(t, srv, client); sErr == nil {
+			t.Fatal("accepted authenticated client with wrong key parameter")
+		}
+	}
+	mismatch := *pki.clientCert.Leaf
+	mismatch.SignatureAlgorithm = x509.MLDSA44
+	if !errors.Is(VerifyPurePQCert(&mismatch), ErrClassicalCryptoRejected) {
+		t.Fatal("accepted wrong issuer signature")
+	}
+	state := tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.MLKEM1024, PeerCertificates: []*x509.Certificate{pki.clientCert.Leaf}}
+	if err := srv.VerifyConnection(state); err == nil {
+		t.Fatal("accepted missing verified chain")
+	}
+	cfg := PurePQTLSConfig(&tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return &tls.Config{}, nil }})
+	if _, err := cfg.GetConfigForClient(nil); err == nil {
+		t.Fatal("dynamic TLS policy override accepted")
+	}
+}
+
+func TestNoStrictRemoteCleartextBackend(t *testing.T) {
+	pki := newMLDSA65PKI(t)
+	cfg := &tls.Config{Certificates: []tls.Certificate{pki.serverCert}, ClientCAs: pki.caPool}
+	for _, target := range []string{"192.0.2.1:4222", "server.internal:4222", "[::]:4222", "localhost:4222"} {
+		if _, err := NewPQProxy(PQProxyConfig{ServerTLS: cfg, TargetAddr: target, StrictPurePQ: true}); err == nil {
+			t.Errorf("accepted unprotected backend %q", target)
+		}
+	}
+}
+
+func TestStrictIssuerRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		params  mldsa.Parameters
+		allowed bool
+	}{
+		{"MLDSA65", mldsa.MLDSA65(), true},
+		{"MLDSA87", mldsa.MLDSA87(), true},
+		{"MLDSA44", mldsa.MLDSA44(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pki := newMLDSAPKIWithIssuer(t, tc.params)
+			if err := VerifyPurePQChainEntry(pki.caCert, 0); err == nil {
+				t.Fatal("accepted CA as an endpoint identity")
+			}
+			if err := VerifyPurePQChainEntry(pki.caCert, 1); (err == nil) != tc.allowed {
+				t.Fatalf("wrong CA acceptance: %v", err)
+			}
+			srv := PurePQTLSConfig(&tls.Config{
+				Certificates: []tls.Certificate{pki.serverCert},
+				ClientCAs:    pki.caPool,
+			})
+			cli := PurePQTLSConfig(&tls.Config{
+				Certificates: []tls.Certificate{pki.clientCert},
+				RootCAs:      pki.caPool, ServerName: "localhost",
+			})
+			_, _, se, ce := runTLSHandshake(t, srv, cli)
+			if (se == nil && ce == nil) != tc.allowed {
+				t.Fatalf("server=%v client=%v", se, ce)
+			}
+		})
 	}
 }

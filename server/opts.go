@@ -524,6 +524,9 @@ type Options struct {
 	// the server and so not presented as a configuration option
 	AlwaysEnableNonce bool
 
+	// Set by the embedding process and retained across configuration reloads.
+	tlsPolicy func(*Options) error
+
 	CustomClientAuthentication Authentication `json:"-"`
 	CustomRouterAuthentication Authentication `json:"-"`
 
@@ -931,7 +934,7 @@ e.g.
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
         ]
         curve_preferences: [
-            "CurveP256",
+            "X25519MLKEM768",
             "CurveP384",
             "CurveP521"
         ]
@@ -5822,6 +5825,19 @@ func GenTLSConfig(tc *TLSConfigOpts) (*tls.Config, error) {
 	}
 
 	return &config, nil
+}
+
+// SetTLSPolicy applies the caller's transport policy to these options and to
+// fresh options on reload, after flag merging but before publishing them.
+func (o *Options) SetTLSPolicy(policy func(*Options) error) error {
+	if policy == nil {
+		return errors.New("TLS policy must not be nil")
+	}
+	if err := policy(o); err != nil {
+		return err
+	}
+	o.tlsPolicy = policy
+	return nil
 }
 
 // MergeOptions will merge two options giving preference to the flagOpts

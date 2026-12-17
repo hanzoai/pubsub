@@ -25,9 +25,9 @@ import (
 
 var (
 	// ErrClassicalCryptoRejected is returned when a peer or local certificate
-	// uses classical cryptography (RSA, ECDSA/P-256/P-384/P-521, Ed25519) in
+	// uses a key or signature outside the ML-DSA-65 leaf and 65/87 issuer policy in
 	// strict pure-PQ mode.
-	ErrClassicalCryptoRejected = errors.New("quasarha: classical cryptography rejected (pure PQ ML-DSA required)")
+	ErrClassicalCryptoRejected = errors.New("quasarha: strict TLS requires ML-DSA-65 leaves and ML-DSA-65/87 issuers")
 
 	// ErrTLSVersionRejected is returned when a connection did not negotiate TLS 1.3.
 	ErrTLSVersionRejected = errors.New("quasarha: TLS 1.3 required")
@@ -52,20 +52,9 @@ func IsAllowedPQCurve(id tls.CurveID, strict bool) bool {
 	return !strict && id == tls.X25519MLKEM768
 }
 
-// isMLDSASignatureAlgorithm reports whether alg is a FIPS 204 ML-DSA signature
-// algorithm.
-func isMLDSASignatureAlgorithm(alg x509.SignatureAlgorithm) bool {
-	switch alg {
-	case x509.MLDSA44, x509.MLDSA65, x509.MLDSA87:
-		return true
-	default:
-		return false
-	}
-}
-
-// VerifyPurePQCert verifies that cert uses a FIPS 204 ML-DSA public key and
-// ML-DSA signature algorithm, rejecting RSA, ECDSA (P-256/P-384/P-521),
-// Ed25519, and all other classical algorithms.
+// VerifyPurePQCert checks key parameters separately from the signature.
+// The leaf uses ML-DSA-65. During CA rotation 65 and 87 issuers are trusted
+// only after the ordinary X.509 chain and usage checks also succeed.
 func VerifyPurePQCert(cert *x509.Certificate) error {
 	if cert == nil {
 		return fmt.Errorf("%w: nil certificate", ErrClassicalCryptoRejected)
@@ -74,13 +63,25 @@ func VerifyPurePQCert(cert *x509.Certificate) error {
 		return fmt.Errorf("%w: certificate %q uses public key algorithm %s",
 			ErrClassicalCryptoRejected, cert.Subject.CommonName, cert.PublicKeyAlgorithm)
 	}
-	if _, ok := cert.PublicKey.(*mldsa.PublicKey); !ok {
-		return fmt.Errorf("%w: certificate %q public key type %T is not *mldsa.PublicKey",
-			ErrClassicalCryptoRejected, cert.Subject.CommonName, cert.PublicKey)
+	key, ok := cert.PublicKey.(*mldsa.PublicKey)
+	if !ok || key == nil || (key.Parameters() != mldsa.MLDSA65() && !(cert.IsCA && key.Parameters() == mldsa.MLDSA87())) {
+		return fmt.Errorf("%w: certificate %q uses unsupported public key parameters", ErrClassicalCryptoRejected, cert.Subject.CommonName)
 	}
-	if !isMLDSASignatureAlgorithm(cert.SignatureAlgorithm) {
+	if cert.SignatureAlgorithm != x509.MLDSA65 && cert.SignatureAlgorithm != x509.MLDSA87 {
 		return fmt.Errorf("%w: certificate %q uses signature algorithm %s",
 			ErrClassicalCryptoRejected, cert.Subject.CommonName, cert.SignatureAlgorithm)
+	}
+	return nil
+}
+
+// VerifyPurePQChainEntry binds the credential role to its chain position.
+// A CA certificate cannot be presented as a workload identity.
+func VerifyPurePQChainEntry(cert *x509.Certificate, index int) error {
+	if err := VerifyPurePQCert(cert); err != nil {
+		return err
+	}
+	if (index == 0) == cert.IsCA {
+		return fmt.Errorf("%w: unexpected CA role at position %d", ErrClassicalCryptoRejected, index)
 	}
 	return nil
 }
@@ -90,7 +91,7 @@ func VerifyPurePQCert(cert *x509.Certificate) error {
 //   - TLS 1.3 only (MinVersion = MaxVersion = tls.VersionTLS13)
 //   - Pure ML-KEM-1024 key exchange only (CurvePreferences = [tls.MLKEM1024])
 //   - Zero classical curves (no P-256, P-384, P-521, X25519, or hybrids)
-//   - Peer and local certificates MUST use FIPS 204 ML-DSA (x509.MLDSA)
+//   - Mutual TLS with ML-DSA-65 leaves and ML-DSA-65 or ML-DSA-87 issuers
 //   - Session tickets disabled so every connection completes a full PQ handshake
 func PurePQTLSConfig(base *tls.Config) *tls.Config {
 	return buildPQTLSConfig(base, true)
@@ -117,6 +118,15 @@ func buildPQTLSConfig(base *tls.Config, strict bool) *tls.Config {
 	cfg.SessionTicketsDisabled = true
 	if strict {
 		cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.InsecureSkipVerify = false
+		// A returned config replaces every guard above. Require static
+		// policy on strict endpoints, including when selecting by SNI.
+		if cfg.GetConfigForClient != nil {
+			cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				return nil, errors.New("quasarha: dynamic TLS configuration is disabled in strict mode")
+			}
+		}
 	} else {
 		cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
 	}
@@ -143,27 +153,33 @@ func verifyPQConnection(cs tls.ConnectionState, strict bool) error {
 	if !strict {
 		return nil
 	}
+	if cs.DidResume || len(cs.PeerCertificates) == 0 || len(cs.VerifiedChains) == 0 {
+		return errors.New("quasarha: strict TLS requires a fresh, verified peer certificate chain")
+	}
 	// In strict pure-PQ mode every peer certificate and every verified chain
 	// certificate (leaf, intermediate, root) must be FIPS 204 ML-DSA.
-	for _, cert := range cs.PeerCertificates {
-		if err := VerifyPurePQCert(cert); err != nil {
+	for i, cert := range cs.PeerCertificates {
+		if err := VerifyPurePQChainEntry(cert, i); err != nil {
 			return err
 		}
 	}
 	for _, chain := range cs.VerifiedChains {
-		for _, cert := range chain {
-			if err := VerifyPurePQCert(cert); err != nil {
+		if len(chain) == 0 {
+			return errors.New("quasarha: empty verified certificate chain")
+		}
+		for i, cert := range chain {
+			if err := VerifyPurePQChainEntry(cert, i); err != nil {
 				return err
 			}
 		}
 	}
 	// Also fail closed if our own local certificate chain is not ML-DSA.
-	for _, raw := range cs.LocalCertificate {
+	for i, raw := range cs.LocalCertificate {
 		cert, err := x509.ParseCertificate(raw)
 		if err != nil {
 			return fmt.Errorf("%w: parse local certificate: %v", ErrClassicalCryptoRejected, err)
 		}
-		if err := VerifyPurePQCert(cert); err != nil {
+		if err := VerifyPurePQChainEntry(cert, i); err != nil {
 			return err
 		}
 	}
@@ -206,12 +222,12 @@ func LoadPQTLSConfig(files TLSFiles) (*tls.Config, error) {
 		}
 		cert.Leaf = leaf
 		if files.StrictPurePQ {
-			for _, raw := range cert.Certificate {
+			for i, raw := range cert.Certificate {
 				parsed, parseErr := x509.ParseCertificate(raw)
 				if parseErr != nil {
 					return nil, fmt.Errorf("quasarha: parse certificate chain entry: %w", parseErr)
 				}
-				if err := VerifyPurePQCert(parsed); err != nil {
+				if err := VerifyPurePQChainEntry(parsed, i); err != nil {
 					return nil, err
 				}
 			}
@@ -314,6 +330,12 @@ func NewPQProxy(cfg PQProxyConfig) (*PQProxy, error) {
 
 	var serverTLS, upstreamTLS *tls.Config
 	if cfg.StrictPurePQ {
+		if cfg.UpstreamTLS == nil {
+			host, _, err := net.SplitHostPort(cfg.TargetAddr)
+			if err != nil || !net.ParseIP(host).IsLoopback() {
+				return nil, errors.New("quasarha: strict proxy requires upstream mTLS outside numeric loopback")
+			}
+		}
 		serverTLS = PurePQTLSConfig(cfg.ServerTLS)
 		if cfg.UpstreamTLS != nil {
 			upstreamTLS = PurePQTLSConfig(cfg.UpstreamTLS)
