@@ -16,7 +16,8 @@ ENV GOOS=$TARGETOS \
     GO111MODULE=on \
     CGO_ENABLED=0
 
-RUN apk add --no-cache ca-certificates && update-ca-certificates
+ENV GOPROXY=https://proxy.golang.org,direct
+RUN apk add --no-cache ca-certificates git && update-ca-certificates
 
 WORKDIR /src
 COPY go.mod go.sum ./
