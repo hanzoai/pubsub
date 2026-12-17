@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/luxfi/age"
+	"lux.network/age"
 )
 
 func openTestStore(t *testing.T) *Store {

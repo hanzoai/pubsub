@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/luxfi/zap"
+	"lux.network/zap"
 	"hanzo.ai/pubsub/internal/consensus"
 	"hanzo.ai/pubsub/internal/store"
 	"hanzo.ai/pubsub/server"
