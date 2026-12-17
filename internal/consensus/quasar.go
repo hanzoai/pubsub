@@ -5,7 +5,7 @@
 //
 // Quasar uses two independent cryptographic layers (BLS + PQ), each verifiable
 // in parallel. All inter-node communication uses ZAP (Zero-copy Application
-// Protocol) — no dependency on github.com/luxfi/p2p.
+// Protocol) — no dependency on lux.network/p2p.
 package consensus
 
 import (
@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/luxfi/consensus/protocol/quasar"
-	"github.com/luxfi/zap"
+	"lux.network/consensus/protocol/quasar"
+	"lux.network/zap"
 
 	"hanzo.ai/pubsub/internal/store"
 )

@@ -21,8 +21,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/luxfi/age"
-	badger "github.com/luxfi/zapdb"
+	"lux.network/age"
+	badger "lux.network/zapdb"
 )
 
 // Store wraps zapdb for pubsub metadata, consensus state, and PQ-safe backup.
