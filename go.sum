@@ -315,7 +315,7 @@ gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C
 gopkg.in/yaml.v3 v3.0.0-20210107192922-496545a6307b/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-hanzo.ai/ha v1.1.2 h1:Xc8gN+CGw/iP3aBrPkaJfZqRFUtptfggMSu0Jl3vmXI=
-hanzo.ai/ha v1.1.2/go.mod h1:GYkY4nFyJd6Itr84G3mYdgLOObiTSw2Nq6Wrc0JWZT4=
+hanzo.ai/ha v1.1.3 h1:2bTCvKnqzMA2/hhgYu25HbDg7O6g0rTCQNleHG6Xj5Q=
+hanzo.ai/ha v1.1.3/go.mod h1:GYkY4nFyJd6Itr84G3mYdgLOObiTSw2Nq6Wrc0JWZT4=
 hanzo.ai/pubsub-go v1.53.1 h1:chyWTJqSyMyAa9VHXBa8vuXjOc/EauXuqIIznssziAY=
 hanzo.ai/pubsub-go v1.53.1/go.mod h1:n/slH9p+23HPZ5hx534l/ehV7/Tt3WS7HGCjgpqGWRM=
