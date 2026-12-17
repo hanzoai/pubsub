@@ -21,7 +21,13 @@ RUN apk add --no-cache ca-certificates git && update-ca-certificates
 
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod \
+RUN --mount=type=secret,id=gh_token \
+    --mount=type=cache,target=/go/pkg/mod \
+    if [ -s /run/secrets/gh_token ]; then \
+      export GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
+             GIT_CONFIG_VALUE_0="https://github.com/"; \
+    fi; \
     go mod download
 
 COPY . /src
