@@ -16,16 +16,22 @@ package main
 //go:generate go run server/errors_gen.go
 
 import (
+	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"hanzo.ai/ha"
 	"hanzo.ai/pubsub/internal/consensus"
 	"hanzo.ai/pubsub/internal/mgmt"
 	"hanzo.ai/pubsub/internal/store"
+	"hanzo.ai/pubsub/quasarha"
 	"hanzo.ai/pubsub/server"
 )
 
@@ -94,6 +100,14 @@ Quasar PQ Consensus (env):
     PUBSUB_QUASAR_THRESHOLD           Signature threshold (default: 1)
     PUBSUB_QUASAR_VALIDATORS          Comma-separated validator IDs
 
+Quasar HA & Pure-PQ TLS (env):
+    PUBSUB_PQ_TLS                    Harden TLS configs to PQ TLS 1.3 (MLKEM1024)
+    PUBSUB_PQ_TLS_STRICT             Enforce 100% pure PQ (MLKEM1024 + ML-DSA only, default: true)
+    PUBSUB_HA_ENABLED                Enable unified Quasar HA supervisor (default: false)
+    PUBSUB_HA_ENDPOINTS              Comma-separated kine/Quasar endpoints
+    PUBSUB_HA_LEASE_KEY              HA leader lease key (default: /hanzo/ha/pubsub/leader)
+    PUBSUB_HA_PROBE_ADDR             HTTP probe address (/primary, /replica, /healthz; default: :8223)
+
 Store (env):
     PUBSUB_STORE_DIR                  zapdb data directory (default: <store_dir>/zapdb)
     PUBSUB_STORE_ENABLED              Enable zapdb store (default: false)
@@ -136,6 +150,13 @@ func main() {
 	// Can be explicitly disabled with --no-jetstream or config file.
 	if !opts.JetStream {
 		opts.JetStream = true
+	}
+
+	// Harden client, cluster, gateway, leafnode, websocket, and MQTT TLS configs
+	// onto Post-Quantum TLS 1.3 (ML-KEM-1024 + ML-DSA in strict pure-PQ mode).
+	if envBool("PUBSUB_PQ_TLS", false) || envBool("PUBSUB_PQ_TLS_STRICT", false) {
+		strictPQ := envBool("PUBSUB_PQ_TLS_STRICT", true)
+		hardenServerPQTLS(opts, strictPQ)
 	}
 
 	// Create the server with appropriate options.
@@ -219,7 +240,152 @@ func main() {
 		defer ms.Stop()
 	}
 
+	// Unified Quasar HA supervisor (opt-in via PUBSUB_HA_ENABLED=true)
+	if envBool("PUBSUB_HA_ENABLED", false) {
+		stopHA := startQuasarHA(s, opts, logger)
+		if stopHA != nil {
+			defer stopHA()
+		}
+	}
+
 	s.WaitForShutdown()
+}
+
+func hardenServerPQTLS(opts *server.Options, strict bool) {
+	wrap := quasarha.PQTLSConfig
+	if strict {
+		wrap = quasarha.PurePQTLSConfig
+	}
+	if opts.TLSConfig != nil {
+		opts.TLSConfig = wrap(opts.TLSConfig)
+	}
+	if opts.Cluster.TLSConfig != nil {
+		opts.Cluster.TLSConfig = wrap(opts.Cluster.TLSConfig)
+	}
+	if opts.Gateway.TLSConfig != nil {
+		opts.Gateway.TLSConfig = wrap(opts.Gateway.TLSConfig)
+	}
+	if opts.LeafNode.TLSConfig != nil {
+		opts.LeafNode.TLSConfig = wrap(opts.LeafNode.TLSConfig)
+	}
+	if opts.Websocket.TLSConfig != nil {
+		opts.Websocket.TLSConfig = wrap(opts.Websocket.TLSConfig)
+	}
+	if opts.MQTT.TLSConfig != nil {
+		opts.MQTT.TLSConfig = wrap(opts.MQTT.TLSConfig)
+	}
+	if opts.AccountResolverTLSConfig != nil {
+		opts.AccountResolverTLSConfig = wrap(opts.AccountResolverTLSConfig)
+	}
+}
+
+func startQuasarHA(s *server.Server, opts *server.Options, logger *slog.Logger) func() {
+	var endpoints []string
+	for _, ep := range strings.Split(os.Getenv("PUBSUB_HA_ENDPOINTS"), ",") {
+		if ep = strings.TrimSpace(ep); ep != "" {
+			endpoints = append(endpoints, ep)
+		}
+	}
+	if len(endpoints) == 0 {
+		logger.Error("PUBSUB_HA_ENABLED=true requires PUBSUB_HA_ENDPOINTS")
+		return nil
+	}
+	strictPQ := envBool("PUBSUB_PQ_TLS_STRICT", true)
+	var storeTLS *tls.Config
+	if cert, key, ca := os.Getenv("PUBSUB_HA_STORE_TLS_CERT"), os.Getenv("PUBSUB_HA_STORE_TLS_KEY"), os.Getenv("PUBSUB_HA_STORE_TLS_CA"); cert != "" || key != "" || ca != "" {
+		var err error
+		storeTLS, err = quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
+			CertFile:     cert,
+			KeyFile:      key,
+			CAFile:       ca,
+			StrictPurePQ: strictPQ,
+		})
+		if err != nil {
+			logger.Error("failed to load Quasar HA store PQ TLS config", "error", err)
+			return nil
+		}
+	}
+
+	nodeID := strings.TrimSpace(os.Getenv("PUBSUB_HA_NODE_ID"))
+	if nodeID == "" {
+		nodeID = opts.ServerName
+	}
+	if nodeID == "" {
+		nodeID, _ = os.Hostname()
+	}
+	nodeAddr := strings.TrimSpace(os.Getenv("PUBSUB_HA_NODE_ADDR"))
+	if nodeAddr == "" {
+		nodeAddr = s.ClientURL()
+	}
+
+	sup, err := quasarha.NewSupervisor(quasarha.SupervisorConfig{
+		Endpoints:      endpoints,
+		StoreTLS:       storeTLS,
+		RequireStorePQ: envBool("PUBSUB_HA_STORE_REQUIRE_PQ", false),
+		StrictPurePQ:   strictPQ,
+		LeaseKey:       strings.TrimSpace(os.Getenv("PUBSUB_HA_LEASE_KEY")),
+		Self:           ha.Member{ID: nodeID, Addr: nodeAddr},
+		Peers:          quasarha.ParsePeers(os.Getenv("PUBSUB_HA_PEERS")),
+		ProbeHealth: func(_ context.Context, m ha.Member) bool {
+			if m.ID == nodeID {
+				return s.ReadyForConnections(50 * time.Millisecond)
+			}
+			return true
+		},
+		Logger: logger,
+		OnPromote: func(l ha.Lease) {
+			logger.Info("pubsub promoted to Quasar HA primary", "key", l.Key, "node", l.Owner.ID, "epoch", uint64(l.Round))
+		},
+		OnDemote: func(reason string) {
+			logger.Warn("pubsub demoted from Quasar HA primary (fail-closed)", "reason", reason)
+		},
+	})
+	if err != nil {
+		logger.Error("failed to initialize Quasar HA supervisor", "error", err)
+		return nil
+	}
+
+	haCtx, haCancel := context.WithCancel(context.Background())
+	go sup.Run(haCtx)
+
+	probeAddr := strings.TrimSpace(os.Getenv("PUBSUB_HA_PROBE_ADDR"))
+	if probeAddr == "" {
+		probeAddr = ":8223"
+	}
+	ln, err := net.Listen("tcp", probeAddr)
+	if err != nil {
+		logger.Error("failed to bind Quasar HA probe listener", "addr", probeAddr, "error", err)
+		haCancel()
+		sup.Close()
+		return nil
+	}
+	var probeTLS *tls.Config
+	if envBool("PUBSUB_HA_PROBE_TLS", false) && opts.TLSConfig != nil {
+		probeTLS = opts.TLSConfig
+	}
+	go func() {
+		if err := sup.ServeProbes(haCtx, ln, probeTLS); err != nil {
+			logger.Error("Quasar HA probe server error", "error", err)
+		}
+	}()
+	logger.Info("Quasar HA supervisor started", "node", nodeID, "probe_addr", ln.Addr(), "strict_pq", strictPQ)
+
+	return func() {
+		haCancel()
+		sup.Close()
+	}
+}
+
+func envBool(key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "true", "1", "yes":
+		return true
+	case "false", "0", "no":
+		return false
+	default:
+		return def
+	}
 }
 
 func envIntDefault(key string, def int) int {
