@@ -4,7 +4,11 @@
 package main
 
 import (
+	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"math/big"
 	"testing"
 
 	"hanzo.ai/pubsub/server"
@@ -62,4 +66,58 @@ func TestHardenServerPQTLS(t *testing.T) {
 			t.Fatalf("cluster curves = %v, want [MLKEM1024 X25519MLKEM768]", got)
 		}
 	})
+}
+
+func TestPureBrokerRequiresClientAndRouteTLS(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, ClientCAs: x509.NewCertPool(), RootCAs: x509.NewCertPool()}
+	for name, o := range map[string]*server.Options{
+		"no_client_tls":        {},
+		"no_route_tls":         {TLSConfig: cfg, Cluster: server.ClusterOpts{Port: 6222}},
+		"outbound_routes_only": {TLSConfig: cfg, RoutesStr: "nats://peer:6222"},
+		"plaintext":            {TLSConfig: cfg, AllowNonTLS: true},
+		"fallback":             {TLSConfig: cfg, TLSHandshakeFirstFallback: 1},
+		"mqtt":                 {TLSConfig: cfg, MQTT: server.MQTTOpts{Port: 1883}},
+		"skip_verify":          {TLSConfig: &tls.Config{Certificates: cfg.Certificates, ClientCAs: cfg.ClientCAs, InsecureSkipVerify: true}},
+		"missing_CA":           {TLSConfig: &tls.Config{Certificates: cfg.Certificates}},
+	} {
+		if o.SetTLSPolicy(requirePureBrokerTLS) == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+	o := &server.Options{TLSConfig: cfg, Cluster: server.ClusterOpts{Port: 6222, TLSConfig: cfg}}
+	if err := o.SetTLSPolicy(requirePureBrokerTLS); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []*tls.Config{o.TLSConfig, o.Cluster.TLSConfig} {
+		if tc.ClientAuth != tls.RequireAndVerifyClientCert || !o.TLSHandshakeFirst || tc.VerifyConnection == nil || len(tc.CurvePreferences) != 1 || tc.CurvePreferences[0] != tls.MLKEM1024 {
+			t.Fatal("did not require pure mTLS before protocol exchange")
+		}
+	}
+}
+
+func TestNativeFleetMode(t *testing.T) {
+	t.Setenv("HANZO_PQ_CRYPTO_SUITE", "mlkem1024-mldsa65")
+	t.Setenv("PUBSUB_PQ_TLS", "true")
+	t.Setenv("PUBSUB_PQ_TLS_STRICT", "true")
+	if ok, err := nativeFleetMode(); !ok || err != nil {
+		t.Fatalf("suite rejected: %v", err)
+	}
+	t.Setenv("PUBSUB_PQ_TLS_STRICT", "false")
+	if _, err := nativeFleetMode(); err == nil {
+		t.Fatal("accepted downgrade")
+	}
+	t.Setenv("PUBSUB_PQ_TLS_STRICT", "true")
+	t.Setenv("HANZO_PQ_CRYPTO_SUITE", "invalid")
+	if _, err := nativeFleetMode(); err == nil {
+		t.Fatal("ignored unrecognized suite")
+	}
 }

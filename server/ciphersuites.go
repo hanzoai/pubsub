@@ -45,7 +45,7 @@ func defaultCipherSuites() []uint16 {
 var curvePreferenceMap = map[string]tls.CurveID{
 	"X25519MLKEM768": tls.X25519MLKEM768,
 	"X25519":         tls.X25519,
-	"CurveP256":      tls.CurveP256,
+	"MLKEM1024":      tls.MLKEM1024,
 	"CurveP384":      tls.CurveP384,
 	"CurveP521":      tls.CurveP521,
 }
@@ -58,15 +58,13 @@ func defaultCurvePreferences() []tls.CurveID {
 		// combined with MLKEM768.
 		return []tls.CurveID{
 			tls.X25519MLKEM768, // post-quantum
-			tls.CurveP256,
 			tls.CurveP384,
 			tls.CurveP521,
 		}
 	}
 	return []tls.CurveID{
 		tls.X25519MLKEM768, // post-quantum
-		tls.X25519,         // faster than P256, arguably more secure
-		tls.CurveP256,
+		tls.X25519,
 		tls.CurveP384,
 		tls.CurveP521,
 	}

@@ -170,13 +170,13 @@ func (s *Server) plugClientTLSOCSPPeer(config *tlsConfigKind) (*tls.Config, bool
 	if tcOpts.OCSPPeerConfig == nil || !tcOpts.OCSPPeerConfig.Verify {
 		return tc, false, nil
 	}
-	tc.VerifyConnection = func(cs tls.ConnectionState) error {
+	tc.VerifyConnection = withOCSPCheck(tc.VerifyConnection, func(cs tls.ConnectionState) error {
 		if !s.tlsClientOCSPValid(cs.VerifiedChains, tcOpts.OCSPPeerConfig) {
 			s.sendOCSPPeerRejectEvent(kind, peerFromVerifiedChains(cs.VerifiedChains), certidp.MsgTLSClientRejectConnection)
 			return errors.New(certidp.MsgTLSClientRejectConnection)
 		}
 		return nil
-	}
+	})
 	return tc, true, nil
 }
 
@@ -190,13 +190,13 @@ func (s *Server) plugServerTLSOCSPPeer(config *tlsConfigKind) (*tls.Config, bool
 	if tcOpts.OCSPPeerConfig == nil || !tcOpts.OCSPPeerConfig.Verify {
 		return tc, false, nil
 	}
-	tc.VerifyConnection = func(cs tls.ConnectionState) error {
+	tc.VerifyConnection = withOCSPCheck(tc.VerifyConnection, func(cs tls.ConnectionState) error {
 		if !s.tlsServerOCSPValid(cs.VerifiedChains, tcOpts.OCSPPeerConfig) {
 			s.sendOCSPPeerRejectEvent(kind, peerFromVerifiedChains(cs.VerifiedChains), certidp.MsgTLSServerRejectConnection)
 			return errors.New(certidp.MsgTLSServerRejectConnection)
 		}
 		return nil
-	}
+	})
 	return tc, true, nil
 }
 

@@ -478,7 +478,7 @@ func (srv *Server) NewOCSPMonitor(config *tlsConfigKind) (*tls.Config, *OCSPMoni
 		// Check whether need to verify staples from a peer router or gateway connection.
 		switch kind {
 		case kindStringMap[ROUTER], kindStringMap[GATEWAY]:
-			tc.VerifyConnection = func(s tls.ConnectionState) error {
+			tc.VerifyConnection = withOCSPCheck(tc.VerifyConnection, func(s tls.ConnectionState) error {
 				oresp := s.OCSPResponse
 				if oresp == nil {
 					return fmt.Errorf("%s peer missing OCSP Staple", kind)
@@ -528,7 +528,7 @@ func (srv *Server) NewOCSPMonitor(config *tlsConfigKind) (*tls.Config, *OCSPMoni
 				}
 
 				return nil
-			}
+			})
 
 			// When server makes a peer connection, need to also present an OCSP Staple.
 			tc.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -989,4 +989,18 @@ func validOCSPResponse(r *ocsp.Response) error {
 	}
 
 	return nil
+}
+
+// withOCSPCheck preserves the broker's transport policy on startup and
+// reload. Installing an OCSP check must never replace peer verification.
+func withOCSPCheck(prior, check func(tls.ConnectionState) error) func(tls.ConnectionState) error {
+	if prior == nil {
+		return check
+	}
+	return func(state tls.ConnectionState) error {
+		if err := prior(state); err != nil {
+			return err
+		}
+		return check(state)
+	}
 }

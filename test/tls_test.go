@@ -1182,7 +1182,7 @@ func TestTLSConnectionCurvePref(t *testing.T) {
 		t.Fatal("Invalid curve preference loaded.")
 	}
 
-	if opts.TLSConfig.CurvePreferences[0] != tls.CurveP256 {
+	if opts.TLSConfig.CurvePreferences[0] != tls.X25519MLKEM768 {
 		t.Fatalf("Invalid curve preference loaded [%v].", opts.TLSConfig.CurvePreferences[0])
 	}
 
