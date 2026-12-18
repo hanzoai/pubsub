@@ -449,6 +449,10 @@ type Options struct {
 	JetStreamMaxMemory         int64         `json:"-"`
 	JetStreamMaxStore          int64         `json:"-"`
 	JetStreamDomain            string        `json:"-"`
+	// QuasarHA enables standalone JetStream compatibility under Quasar HA
+	// (no NATS Raft clustering): R>1 streams/consumers on disk or requested by
+	// clients are transparently normalized to local R1 while Quasar handles HA.
+	QuasarHA                   bool          `json:"-"`
 	JetStreamExtHint           string        `json:"-"`
 	JetStreamKey               string        `json:"-"`
 	JetStreamOldKey            string        `json:"-"`

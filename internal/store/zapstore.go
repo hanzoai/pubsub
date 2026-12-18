@@ -100,6 +100,13 @@ func Open(cfg Config) (*Store, error) {
 	if len(cfg.EncryptionKey) > 0 {
 		opts.EncryptionKey = cfg.EncryptionKey
 		opts.EncryptionKeyRotationDuration = 24 * time.Hour
+		// zapdb/badger requires IndexCacheSize > 0 for encrypted tables.
+		if opts.IndexCacheSize == 0 {
+			opts.IndexCacheSize = 16 << 20
+		}
+		if opts.BlockCacheSize == 0 {
+			opts.BlockCacheSize = 16 << 20
+		}
 	}
 
 	db, err := badger.Open(opts)

@@ -4575,9 +4575,13 @@ func (s *Server) jsConsumerCreateRequest(sub *subscription, c *client, a *Accoun
 
 	// If we are here we are single server mode.
 	if req.Config.Replicas > 1 {
-		resp.Error = NewJSStreamReplicasNotSupportedError()
-		s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
-		return
+		if s.getOpts().QuasarHA && s.standAloneMode() {
+			req.Config.Replicas = 1
+		} else {
+			resp.Error = NewJSStreamReplicasNotSupportedError()
+			s.sendAPIErrResponse(ci, acc, subject, reply, string(msg), s.jsonResponse(&resp))
+			return
+		}
 	}
 
 	stream, err := acc.lookupStream(req.Stream)

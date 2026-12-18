@@ -1345,6 +1345,10 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 				continue
 			}
 
+			if cfg.ConsumerConfig.Replicas > 1 && s.getOpts().QuasarHA && !s.JetStreamIsClustered() && s.standAloneMode() {
+				s.Noticef("    Quasar HA: migrating consumer '%s > %s > %s' from Raft R%d to standalone R1", a.Name, mset.name(), cfg.Name, cfg.ConsumerConfig.Replicas)
+				cfg.ConsumerConfig.Replicas = 1
+			}
 			isEphemeral := !isDurableConsumer(&cfg.ConsumerConfig)
 			if isEphemeral {
 				// This is an ephemeral consumer and this could fail on restart until
@@ -1530,6 +1534,15 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			}
 		}
 
+		// In Quasar HA standalone mode (JetStream Raft disabled), migrate any
+		// existing Raft R>1 stream metadata cleanly to local R1 without data loss.
+		migratedReplicas := false
+		if cfg.StreamConfig.Replicas > 1 && s.getOpts().QuasarHA && !s.JetStreamIsClustered() && s.standAloneMode() {
+			s.Noticef("  Quasar HA: migrating stream '%s > %s' from Raft R%d to standalone R1", a.Name, cfg.StreamConfig.Name, cfg.StreamConfig.Replicas)
+			cfg.StreamConfig.Replicas = 1
+			migratedReplicas = true
+		}
+
 		// Add in the stream.
 		mset, err := a.recoverStream(&cfg.StreamConfig)
 		if err != nil {
@@ -1542,6 +1555,11 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 				}
 			}
 			return nil
+		}
+		if migratedReplicas && mset.store != nil {
+			if uerr := mset.store.UpdateConfig(&mset.cfg); uerr != nil {
+				s.Warnf("  Quasar HA: failed persisting R1 metadata for stream '%s > %s': %v", a.Name, mset.name(), uerr)
+			}
 		}
 		if !cfg.Created.IsZero() {
 			mset.setCreatedTime(cfg.Created)

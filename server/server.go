@@ -3794,6 +3794,34 @@ func (s *Server) NumClients() int {
 	return len(s.clients)
 }
 
+// DisconnectExternalClients closes all non-internal, non-in-process TCP client
+// connections except those whose client name starts with exemptNamePrefix.
+// Used by Quasar HA on primary demotion so clients reconnect immediately to the
+// newly promoted primary without split-brain.
+func (s *Server) DisconnectExternalClients(exemptNamePrefix string) int {
+	s.mu.RLock()
+	conns := make([]*client, 0, len(s.clients))
+	for _, c := range s.clients {
+		if c == nil || c.iproc || c.kind != CLIENT {
+			continue
+		}
+		if exemptNamePrefix != "" {
+			c.mu.Lock()
+			name := c.opts.Name
+			c.mu.Unlock()
+			if strings.HasPrefix(name, exemptNamePrefix) {
+				continue
+			}
+		}
+		conns = append(conns, c)
+	}
+	s.mu.RUnlock()
+	for _, c := range conns {
+		c.closeConnection(ClientClosed)
+	}
+	return len(conns)
+}
+
 // GetClient will return the client associated with cid.
 func (s *Server) GetClient(cid uint64) *client {
 	return s.getClient(cid)
