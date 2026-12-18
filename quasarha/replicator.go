@@ -48,6 +48,7 @@ type StandbyReplicator struct {
 	sup          *Supervisor
 	accounts     []ReplicatorAccount
 	clientTLS    *tls.Config
+	tlsCache     tls.ClientSessionCache
 	syncInterval time.Duration
 	maxBatch     int
 	logger       *slog.Logger
@@ -55,6 +56,36 @@ type StandbyReplicator struct {
 	mu            sync.Mutex
 	lastSyncedSeq map[string]uint64
 	syncedMsgs    uint64
+
+	sessMu   sync.Mutex
+	sessions map[string]*replicatorSession
+}
+
+type replicatorSession struct {
+	primaryURL string
+	remoteNC   *nats.Conn
+	remoteJS   jetstream.JetStream
+	localNC    *nats.Conn
+	localJS    jetstream.JetStream
+}
+
+func (s *replicatorSession) close() {
+	if s == nil {
+		return
+	}
+	if s.remoteNC != nil {
+		s.remoteNC.Close()
+	}
+	if s.localNC != nil {
+		s.localNC.Close()
+	}
+}
+
+func (s *replicatorSession) healthy(primaryURL string) bool {
+	return s != nil &&
+		s.primaryURL == primaryURL &&
+		s.remoteNC != nil && s.remoteNC.IsConnected() &&
+		s.localNC != nil && s.localNC.IsConnected()
 }
 
 // NewStandbyReplicator creates a StandbyReplicator.
@@ -75,15 +106,36 @@ func NewStandbyReplicator(cfg ReplicatorConfig) *StandbyReplicator {
 	if len(accounts) == 0 {
 		accounts = []ReplicatorAccount{{Name: "$G"}}
 	}
+	var tlsCache tls.ClientSessionCache
+	if cfg.ClientTLS != nil {
+		if cfg.ClientTLS.ClientSessionCache != nil {
+			tlsCache = cfg.ClientTLS.ClientSessionCache
+		} else {
+			tlsCache = tls.NewLRUClientSessionCache(64)
+		}
+	}
 	return &StandbyReplicator{
 		ns:            cfg.Server,
 		sup:           cfg.Supervisor,
 		accounts:      accounts,
 		clientTLS:     cfg.ClientTLS,
+		tlsCache:      tlsCache,
 		syncInterval:  interval,
 		maxBatch:      maxBatch,
 		logger:        logger,
 		lastSyncedSeq: make(map[string]uint64),
+		sessions:      make(map[string]*replicatorSession),
+	}
+}
+
+// Close tears down all pooled primary and local replication connections.
+func (r *StandbyReplicator) Close() {
+	r.sessMu.Lock()
+	sessions := r.sessions
+	r.sessions = make(map[string]*replicatorSession)
+	r.sessMu.Unlock()
+	for _, s := range sessions {
+		s.close()
 	}
 }
 
@@ -96,6 +148,7 @@ func (r *StandbyReplicator) SyncedMessages() uint64 {
 
 // Run executes the continuous standby replication loop until ctx is canceled.
 func (r *StandbyReplicator) Run(ctx context.Context) {
+	defer r.Close()
 	ticker := time.NewTicker(r.syncInterval)
 	defer ticker.Stop()
 	for {
@@ -116,6 +169,7 @@ func (r *StandbyReplicator) SyncOnce(ctx context.Context) {
 	}
 	st := r.sup.Status()
 	if st.IsPrimary || st.QuorumDegraded || st.Role != RoleReplica || st.LeaderAddr == "" || st.LeaderID == st.NodeID {
+		r.Close()
 		return
 	}
 
@@ -133,55 +187,105 @@ func (r *StandbyReplicator) SyncOnce(ctx context.Context) {
 			return
 		}
 		if err := r.syncAccount(ctx, primaryURL, st.NodeID, acc); err != nil {
+			r.dropSession(acc.Name)
 			r.logger.Debug("quasarha: standby stream sync warning",
 				"account", acc.Name, "leader", st.LeaderID, "error", err)
 		}
 	}
 }
 
-func (r *StandbyReplicator) syncAccount(ctx context.Context, primaryURL, nodeID string, acc ReplicatorAccount) error {
+func (r *StandbyReplicator) dropSession(accountName string) {
+	r.sessMu.Lock()
+	s := r.sessions[accountName]
+	delete(r.sessions, accountName)
+	r.sessMu.Unlock()
+	s.close()
+}
+
+func (r *StandbyReplicator) getSession(primaryURL, nodeID string, acc ReplicatorAccount) (*replicatorSession, error) {
+	r.sessMu.Lock()
+	existing := r.sessions[acc.Name]
+	if existing.healthy(primaryURL) {
+		r.sessMu.Unlock()
+		return existing, nil
+	}
+	if existing != nil {
+		delete(r.sessions, acc.Name)
+	}
+	r.sessMu.Unlock()
+	existing.close()
+
 	remoteOpts := []nats.Option{
 		nats.Name(ReplicatorClientPrefix + nodeID),
 		nats.Timeout(5 * time.Second),
 		nats.DontRandomize(),
+		nats.NoReconnect(),
 	}
 	localOpts := []nats.Option{
 		nats.InProcessServer(r.ns),
 		nats.Name(ReplicatorClientPrefix + "local-" + nodeID),
 		nats.DontRandomize(),
+		nats.NoReconnect(),
 	}
 	if acc.Username != "" {
 		remoteOpts = append(remoteOpts, nats.UserInfo(acc.Username, acc.Password))
 		localOpts = append(localOpts, nats.UserInfo(acc.Username, acc.Password))
 	}
 	if r.clientTLS != nil {
-		remoteOpts = append(remoteOpts, nats.Secure(r.clientTLS.Clone()))
+		tlsCfg := r.clientTLS.Clone()
+		if tlsCfg.ClientSessionCache == nil && r.tlsCache != nil {
+			tlsCfg.ClientSessionCache = r.tlsCache
+		}
+		remoteOpts = append(remoteOpts, nats.Secure(tlsCfg))
 	}
 
 	remoteNC, err := nats.Connect(primaryURL, remoteOpts...)
 	if err != nil {
-		return fmt.Errorf("connect primary %s: %w", primaryURL, err)
+		return nil, fmt.Errorf("connect primary %s: %w", primaryURL, err)
 	}
-	defer remoteNC.Close()
-
 	localNC, err := nats.Connect(nats.DefaultURL, localOpts...)
 	if err != nil {
-		return fmt.Errorf("connect local in-process: %w", err)
+		remoteNC.Close()
+		return nil, fmt.Errorf("connect local in-process: %w", err)
 	}
-	defer localNC.Close()
-
 	remoteJS, err := jetstream.New(remoteNC)
 	if err != nil {
-		return fmt.Errorf("remote jetstream: %w", err)
+		remoteNC.Close()
+		localNC.Close()
+		return nil, fmt.Errorf("remote jetstream: %w", err)
 	}
 	localJS, err := jetstream.New(localNC)
 	if err != nil {
-		return fmt.Errorf("local jetstream: %w", err)
+		remoteNC.Close()
+		localNC.Close()
+		return nil, fmt.Errorf("local jetstream: %w", err)
+	}
+
+	sess := &replicatorSession{
+		primaryURL: primaryURL,
+		remoteNC:   remoteNC,
+		remoteJS:   remoteJS,
+		localNC:    localNC,
+		localJS:    localJS,
+	}
+
+	r.sessMu.Lock()
+	prev := r.sessions[acc.Name]
+	r.sessions[acc.Name] = sess
+	r.sessMu.Unlock()
+	prev.close()
+	return sess, nil
+}
+
+func (r *StandbyReplicator) syncAccount(ctx context.Context, primaryURL, nodeID string, acc ReplicatorAccount) error {
+	sess, err := r.getSession(primaryURL, nodeID, acc)
+	if err != nil {
+		return err
 	}
 
 	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	lister := remoteJS.ListStreams(listCtx)
+	lister := sess.remoteJS.ListStreams(listCtx)
 	for info := range lister.Info() {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -189,7 +293,7 @@ func (r *StandbyReplicator) syncAccount(ctx context.Context, primaryURL, nodeID 
 		if info == nil {
 			continue
 		}
-		if err := r.syncStream(ctx, remoteJS, localJS, acc.Name, info); err != nil {
+		if err := r.syncStream(ctx, sess.remoteJS, sess.localJS, acc.Name, info); err != nil {
 			r.logger.Debug("quasarha: stream sync failed",
 				"account", acc.Name, "stream", info.Config.Name, "error", err)
 		}
