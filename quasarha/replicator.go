@@ -312,7 +312,7 @@ func ReplicatorAccountsFromOptions(opts *server.Options) []ReplicatorAccount {
 		accName := "$G"
 		if u.Account != nil {
 			accName = u.Account.GetName()
-			if accName == opts.SystemAccount || accName == "$SYS" || !u.Account.JetStreamEnabled() {
+			if accName == opts.SystemAccount || accName == "$SYS" {
 				continue
 			}
 		}
