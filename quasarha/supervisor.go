@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -166,6 +167,7 @@ type SupervisorConfig struct {
 // exposing HTTP /primary, /replica, and /healthz probes.
 type Supervisor struct {
 	elector           *lease.Elector
+	store             lease.Store
 	ownedKine         *kine.Store
 	leaseKey          string
 	self              ha.Member
@@ -176,6 +178,8 @@ type Supervisor struct {
 	logger            *slog.Logger
 
 	fence *ha.EpochFence
+
+	stepDownUntilUnixNano atomic.Int64
 
 	mu     sync.RWMutex
 	status Status
@@ -231,27 +235,8 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 		logger = slog.Default()
 	}
 
-	elector, err := lease.NewElector(lease.ElectorConfig{
-		Store:          store,
-		Key:            leaseKey,
-		Self:           cfg.Self,
-		Peers:          cfg.Peers,
-		LeaseTTL:       ttl,
-		RenewInterval:  renew,
-		TakeoverJitter: cfg.TakeoverJitter,
-		Authority:      cfg.Authority,
-		ProbeHealth:    cfg.ProbeHealth,
-		Now:            nowFn,
-	})
-	if err != nil {
-		if ownedKine != nil {
-			ownedKine.Close()
-		}
-		return nil, err
-	}
-
-	return &Supervisor{
-		elector:           elector,
+	sup := &Supervisor{
+		store:             store,
 		ownedKine:         ownedKine,
 		leaseKey:          leaseKey,
 		self:              cfg.Self,
@@ -267,7 +252,40 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 			LeaseKey: leaseKey,
 			Role:     RoleUnknown,
 		},
-	}, nil
+	}
+
+	userProbe := cfg.ProbeHealth
+	wrappedProbe := func(ctx context.Context, m ha.Member) bool {
+		if m.ID == cfg.Self.ID && sup.isSteppingDown() {
+			return false
+		}
+		if userProbe != nil {
+			return userProbe(ctx, m)
+		}
+		return true
+	}
+
+	elector, err := lease.NewElector(lease.ElectorConfig{
+		Store:          store,
+		Key:            leaseKey,
+		Self:           cfg.Self,
+		Peers:          cfg.Peers,
+		LeaseTTL:       ttl,
+		RenewInterval:  renew,
+		TakeoverJitter: cfg.TakeoverJitter,
+		Authority:      cfg.Authority,
+		ProbeHealth:    wrappedProbe,
+		Now:            nowFn,
+	})
+	if err != nil {
+		if ownedKine != nil {
+			ownedKine.Close()
+		}
+		return nil, err
+	}
+	sup.elector = elector
+
+	return sup, nil
 }
 
 // Step performs one atomic, fail-closed leadership reconciliation step.
@@ -397,6 +415,41 @@ func (s *Supervisor) Demote(reason string) bool {
 	return wasPrimary
 }
 
+func (s *Supervisor) isSteppingDown() bool {
+	until := s.stepDownUntilUnixNano.Load()
+	return until > 0 && s.now().UTC().UnixNano() < until
+}
+
+// StepDown performs a planned, graceful leadership handoff: enters a local
+// cooldown so this node yields takeover, immediately expires our lease in the
+// backing store via atomic ModRevision CAS so a warm standby acquires epoch+1
+// on its next reconcile tick, and demotes locally.
+func (s *Supervisor) StepDown(ctx context.Context, cooldown time.Duration) error {
+	if cooldown <= 0 {
+		cooldown = 20 * time.Second
+	}
+	now := s.now().UTC()
+	s.stepDownUntilUnixNano.Store(now.Add(cooldown).UnixNano())
+
+	var casErr error
+	if s.store != nil {
+		rec, err := s.store.Get(ctx, s.leaseKey)
+		if err != nil {
+			casErr = err
+		} else if rec.Exists && rec.Lease.Node == s.self.ID {
+			expired := rec.Lease
+			expired.UpdatedAt = now
+			expired.ExpiresAt = now.Add(-1 * time.Second)
+			if _, _, err := s.store.CompareAndSwap(ctx, s.leaseKey, rec.ModRev, expired); err != nil {
+				casErr = err
+			}
+		}
+	}
+
+	s.Demote("planned-stepdown")
+	return casErr
+}
+
 // Run executes the reconciliation loop until ctx is canceled, failing closed
 // on exit.
 func (s *Supervisor) Run(ctx context.Context) {
@@ -418,9 +471,16 @@ func (s *Supervisor) Run(ctx context.Context) {
 	}
 }
 
-// Close demotes this node and closes any kine.Store owned by the Supervisor.
+// Close gracefully steps down if primary, demotes this node, and closes any
+// kine.Store owned by the Supervisor.
 func (s *Supervisor) Close() {
-	s.Demote("supervisor closed")
+	if s.IsPrimary() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.StepDown(ctx, 30*time.Second)
+		cancel()
+	} else {
+		s.Demote("supervisor closed")
+	}
 	if s.ownedKine != nil {
 		s.ownedKine.Close()
 	}
@@ -497,7 +557,27 @@ func (s *Supervisor) Handler() http.Handler {
 	mux.HandleFunc("/primary", s.handlePrimary)
 	mux.HandleFunc("/replica", s.handleReplica)
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/stepdown", s.handleStepDown)
 	return mux
+}
+
+func (s *Supervisor) handleStepDown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cooldown := 20 * time.Second
+	if raw := strings.TrimSpace(r.URL.Query().Get("cooldown")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			cooldown = d
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.StepDown(ctx, cooldown); err != nil {
+		s.logger.Warn("quasarha planned stepdown CAS warning", "error", err)
+	}
+	writeProbeJSON(w, http.StatusOK, s.Status())
 }
 
 func (s *Supervisor) handlePrimary(w http.ResponseWriter, _ *http.Request) {

@@ -215,10 +215,30 @@ func (s *Server) Start() error {
 		s.logger.Info("zapdb store opened", "path", st.Path())
 	}
 
+	// Configure Pure-PQ mTLS on both ZAP management (:9222) and Quasar
+	// consensus (:9223) listeners when HANZO_PQ_TLS_DIR is set (or explicit
+	// ZAPTLS was supplied).
+	zapTLS := s.zapTLS
+	if zapTLS == nil {
+		var err error
+		zapTLS, err = loadZAPTLSFromEnv()
+		if err != nil {
+			closeOnErr()
+			return fmt.Errorf("mgmt: zap pq tls: %w", err)
+		}
+		s.zapTLS = zapTLS
+	}
+
 	// Initialize Quasar PQ consensus if configured
 	if s.quasarCfg != nil {
 		if s.quasarCfg.Logger == nil {
 			s.quasarCfg.Logger = s.logger
+		}
+		if s.quasarCfg.Store == nil {
+			s.quasarCfg.Store = s.store
+		}
+		if s.quasarCfg.ZAPTLS == nil && s.zapTLS != nil {
+			s.quasarCfg.ZAPTLS = s.zapTLS.Clone()
 		}
 		qu, err := consensus.New(*s.quasarCfg)
 		if err != nil {
@@ -229,30 +249,12 @@ func (s *Server) Start() error {
 			closeOnErr()
 			return fmt.Errorf("mgmt: quasar start: %w", err)
 		}
-		// Connect static peers
-		for _, peer := range s.quasarCfg.ZAPPeers {
-			if err := qu.ConnectPeer(peer); err != nil {
-				s.logger.Warn("quasar: connect peer failed", "peer", peer, "error", err)
-			}
-		}
 		s.quasar = qu
 		s.logger.Info("quasar PQ consensus started",
 			"threshold", s.quasarCfg.Threshold,
 			"zap_port", s.quasarCfg.ZAPPort,
+			"pq_mtls", s.quasarCfg.ZAPTLS != nil,
 			"peers", len(s.quasarCfg.ZAPPeers))
-	}
-
-	// Configure Pure-PQ mTLS on the ZAP management listener when HANZO_PQ_TLS_DIR
-	// is set (or explicit ZAPTLS was supplied).
-	zapTLS := s.zapTLS
-	if zapTLS == nil {
-		var err error
-		zapTLS, err = loadZAPTLSFromEnv()
-		if err != nil {
-			closeOnErr()
-			return fmt.Errorf("mgmt: zap pq tls: %w", err)
-		}
-		s.zapTLS = zapTLS
 	}
 
 	// Start ZAP node
@@ -307,6 +309,11 @@ func (s *Server) Start() error {
 	}()
 
 	return nil
+}
+
+// Quasar returns the active Quasar PQ consensus engine, or nil if disabled.
+func (s *Server) Quasar() *consensus.Quasar {
+	return s.quasar
 }
 
 // Stop gracefully stops the management server.
@@ -959,11 +966,37 @@ func loadZAPTLSFromEnv() (*tls.Config, error) {
 	if dir == "" {
 		return nil, nil
 	}
-	return quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
+	cfg, err := quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
 		CertFile:          filepath.Join(dir, "tls.crt"),
 		KeyFile:           filepath.Join(dir, "tls.key"),
 		CAFile:            filepath.Join(dir, "ca.crt"),
 		RequireClientCert: true,
 		StrictPurePQ:      true,
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Populate ServerName for outbound Pure-PQ mTLS peer dials (e.g. Quasar :9223)
+	// from the leaf certificate's DNS SANs so tls.Client verifies peer certs
+	// strictly without InsecureSkipVerify.
+	if cfg.ServerName == "" && len(cfg.Certificates) > 0 && cfg.Certificates[0].Leaf != nil {
+		cfg.ServerName = pickPeerServerName(cfg.Certificates[0].Leaf.DNSNames)
+	}
+	return cfg, nil
+}
+
+func pickPeerServerName(dnsNames []string) string {
+	for _, preferred := range []string{"pubsub", "hanzo-pq-zap.internal"} {
+		for _, name := range dnsNames {
+			if name == preferred {
+				return name
+			}
+		}
+	}
+	for _, name := range dnsNames {
+		if name != "" && !strings.HasPrefix(name, "*") {
+			return name
+		}
+	}
+	return ""
 }

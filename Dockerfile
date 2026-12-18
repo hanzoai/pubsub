@@ -52,7 +52,7 @@ COPY docker/nats-server.conf                             /pubsub/conf/server.con
 COPY --from=builder /out/pubsub                          /bin/pubsub
 
 USER 65532:65532
-EXPOSE 4222 8222 6222 5222 9222 9280
+EXPOSE 4222 8222 8223 9222 9223 9280
 
 ENTRYPOINT ["/bin/pubsub"]
 CMD ["-c", "/pubsub/conf/server.conf"]

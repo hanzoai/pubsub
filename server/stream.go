@@ -1671,6 +1671,9 @@ func (s *Server) checkStreamCfg(config *StreamConfig, acc *Account, pedantic boo
 	if cfg.Replicas < 0 {
 		return cfg, NewJSReplicasCountCannotBeNegativeError()
 	}
+	if cfg.Replicas > 1 && s.getOpts().QuasarHA && !s.JetStreamIsClustered() && s.standAloneMode() {
+		cfg.Replicas = 1
+	}
 	if cfg.MaxMsgs == 0 || cfg.MaxMsgs < -1 {
 		if pedantic && cfg.MaxMsgs < -1 {
 			return StreamConfig{}, NewJSPedanticError(fmt.Errorf("max_msgs must be set to -1"))

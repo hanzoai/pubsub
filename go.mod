@@ -24,6 +24,7 @@ require (
 	hanzo.ai/pubsub-go v1.53.1
 	lux.network/age v1.6.1
 	lux.network/consensus v1.36.100
+	lux.network/crypto v1.20.18
 	lux.network/zap v1.2.13
 	lux.network/zapdb v1.10.8
 )
@@ -106,7 +107,6 @@ require (
 	lux.network/accel v1.3.4 // indirect
 	lux.network/constants v1.6.7 // indirect
 	lux.network/corona v0.10.8 // indirect
-	lux.network/crypto v1.20.18 // indirect
 	lux.network/dkg v0.5.2 // indirect
 	lux.network/geth v1.20.7 // indirect
 	lux.network/ids v1.3.6 // indirect

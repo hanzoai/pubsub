@@ -17,15 +17,19 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"hanzo.ai/ha"
@@ -168,6 +172,14 @@ func main() {
 		opts.JetStream = true
 	}
 
+	// Quasar HA mode replaces NATS JetStream Raft clustering with fenced Quasar
+	// leadership and standby stream replication. Enable standalone R3->R1 stream
+	// compatibility before opening the JetStream store.
+	haEnabled := envBool("PUBSUB_HA_ENABLED", false)
+	if haEnabled {
+		opts.QuasarHA = true
+	}
+
 	// Create the server with appropriate options.
 	s, err := server.NewServer(opts)
 	if err != nil {
@@ -238,8 +250,13 @@ func main() {
 		if dir == "" {
 			dir = filepath.Join(os.TempDir(), "pubsub-zapdb")
 		}
-		mgmtCfg.Store = &store.Config{Dir: dir, SyncWrites: true}
-		logger.Info("zapdb store enabled", "dir", dir)
+		encKey := loadStoreEncryptionKey()
+		mgmtCfg.Store = &store.Config{
+			Dir:           dir,
+			EncryptionKey: encKey,
+			SyncWrites:    true,
+		}
+		logger.Info("zapdb store enabled", "dir", dir, "aes256", len(encKey) == 32)
 	}
 
 	ms := mgmt.New(mgmtCfg)
@@ -251,8 +268,8 @@ func main() {
 	}
 
 	// Unified Quasar HA supervisor (opt-in via PUBSUB_HA_ENABLED=true)
-	if envBool("PUBSUB_HA_ENABLED", false) {
-		stopHA := startQuasarHA(s, opts, logger)
+	if haEnabled {
+		stopHA := startQuasarHA(s, opts, ms, logger)
 		if stopHA != nil {
 			defer stopHA()
 		}
@@ -346,7 +363,7 @@ func hardenServerPQTLS(opts *server.Options, strict bool) {
 	}
 }
 
-func startQuasarHA(s *server.Server, opts *server.Options, logger *slog.Logger) func() {
+func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logger *slog.Logger) func() {
 	var endpoints []string
 	for _, ep := range strings.Split(os.Getenv("PUBSUB_HA_ENDPOINTS"), ",") {
 		if ep = strings.TrimSpace(ep); ep != "" {
@@ -385,6 +402,49 @@ func startQuasarHA(s *server.Server, opts *server.Options, logger *slog.Logger) 
 		nodeAddr = s.ClientURL()
 	}
 
+	labeler, labelErr := quasarha.NewPodRoleLabeler(quasarha.PodRoleLabelerConfig{
+		PodName:   os.Getenv("POD_NAME"),
+		Namespace: os.Getenv("POD_NAMESPACE"),
+		LabelKey:  os.Getenv("PUBSUB_HA_K8S_LABEL_KEY"),
+		Logger:    logger,
+	})
+	if labelErr != nil {
+		logger.Warn("Quasar HA k8s pod role labeler unavailable", "error", labelErr)
+	}
+
+	haCtx, haCancel := context.WithCancel(context.Background())
+
+	patchRole := func(role string) {
+		if labeler == nil {
+			return
+		}
+		pctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err := labeler.SetRole(pctx, role); err != nil {
+			logger.Warn("Quasar HA pod role label patch failed", "role", role, "error", err)
+		} else {
+			logger.Info("Quasar HA pod role label updated", "role", role, "node", nodeID)
+		}
+	}
+
+	submitQuasarCheckpoint := func(subject string) {
+		if ms == nil || ms.Quasar() == nil {
+			return
+		}
+		qctx, cancel := context.WithTimeout(haCtx, 5*time.Second)
+		defer cancel()
+		hash, err := ms.Quasar().Submit(qctx, consensus.Op{
+			Type:    consensus.OpStreamCheckpoint,
+			Stream:  string(quasarha.DomainPubSub),
+			Subject: subject,
+		})
+		if err != nil {
+			logger.Warn("Quasar checkpoint submit failed", "subject", subject, "error", err)
+			return
+		}
+		logger.Info("Quasar checkpoint submitted", "subject", subject, "hash", hash)
+	}
+
 	sup, err := quasarha.NewSupervisor(quasarha.SupervisorConfig{
 		Endpoints:      endpoints,
 		StoreTLS:       storeTLS,
@@ -402,18 +462,89 @@ func startQuasarHA(s *server.Server, opts *server.Options, logger *slog.Logger) 
 		Logger: logger,
 		OnPromote: func(l ha.Lease) {
 			logger.Info("pubsub promoted to Quasar HA primary", "key", l.Key, "node", l.Owner.ID, "epoch", uint64(l.Round))
+			go patchRole("primary")
+			go submitQuasarCheckpoint(fmt.Sprintf("promote.epoch.%d.%s", uint64(l.Round), l.Owner.ID))
 		},
 		OnDemote: func(reason string) {
 			logger.Warn("pubsub demoted from Quasar HA primary (fail-closed)", "reason", reason)
+			patchRole("standby")
+			dropped := s.DisconnectExternalClients(quasarha.ReplicatorClientPrefix)
+			logger.Info("disconnected external clients on Quasar HA demotion", "dropped", dropped, "reason", reason)
 		},
 	})
 	if err != nil {
 		logger.Error("failed to initialize Quasar HA supervisor", "error", err)
+		haCancel()
 		return nil
 	}
 
-	haCtx, haCancel := context.WithCancel(context.Background())
+	// Mark standby immediately before initial election settles.
+	go patchRole("standby")
 	go sup.Run(haCtx)
+	if labeler != nil {
+		go labeler.RunReconcileLoop(haCtx, sup, 10*time.Second)
+	}
+
+	// Start standby JetStream stream replicator (syncs primary -> standbys without Raft).
+	var replTLS *tls.Config
+	if dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR")); dir != "" {
+		if cfg, terr := quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
+			CertFile:     filepath.Join(dir, "tls.crt"),
+			KeyFile:      filepath.Join(dir, "tls.key"),
+			CAFile:       filepath.Join(dir, "ca.crt"),
+			ServerName:   "pubsub",
+			StrictPurePQ: false,
+		}); terr == nil {
+			replTLS = cfg
+		}
+	}
+	repl := quasarha.NewStandbyReplicator(quasarha.ReplicatorConfig{
+		Server:       s,
+		Supervisor:   sup,
+		Accounts:     quasarha.ReplicatorAccountsFromOptions(opts),
+		ClientTLS:    replTLS,
+		SyncInterval: 2 * time.Second,
+		Logger:       logger,
+	})
+	go repl.Run(haCtx)
+
+	// Periodic Quasar consensus checkpoint on the active primary so all 3 validators
+	// maintain verified BLS + ML-DSA-65 finality height > 0 continuously.
+	if ms != nil && ms.Quasar() != nil {
+		go func() {
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-haCtx.Done():
+					return
+				case <-ticker.C:
+					st := sup.Status()
+					if st.IsPrimary {
+						submitQuasarCheckpoint(fmt.Sprintf("heartbeat.epoch.%d.%s", st.Epoch, st.NodeID))
+					}
+				}
+			}
+		}()
+	}
+
+	// Graceful pre-shutdown leadership handoff on SIGTERM/SIGINT so rolling
+	// restarts transfer the lease to a warm standby in < 1s.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		select {
+		case <-haCtx.Done():
+		case sig := <-sigCh:
+			if sup.IsPrimary() {
+				logger.Info("Quasar HA handing off primary lease on signal", "signal", sig.String())
+				sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = sup.StepDown(sctx, 30*time.Second)
+				cancel()
+			}
+		}
+		signal.Stop(sigCh)
+	}()
 
 	probeAddr := strings.TrimSpace(os.Getenv("PUBSUB_HA_PROBE_ADDR"))
 	if probeAddr == "" {
@@ -486,4 +617,27 @@ func envIntDefault(key string, def int) int {
 		n = n*10 + int(c-'0')
 	}
 	return n
+}
+
+func loadStoreEncryptionKey() []byte {
+	if raw := strings.TrimSpace(os.Getenv("PUBSUB_STORE_KEY")); raw != "" {
+		if decoded, err := hex.DecodeString(raw); err == nil && (len(decoded) == 16 || len(decoded) == 24 || len(decoded) == 32) {
+			return decoded
+		}
+		sum := sha256.Sum256([]byte("hanzo-pubsub-zapdb-aes256-v1:" + raw))
+		return sum[:]
+	}
+	if keyFile := strings.TrimSpace(os.Getenv("PUBSUB_STORE_KEY_FILE")); keyFile != "" {
+		if data, err := os.ReadFile(keyFile); err == nil && len(data) > 0 {
+			sum := sha256.Sum256(append([]byte("hanzo-pubsub-zapdb-aes256-v1:"), data...))
+			return sum[:]
+		}
+	}
+	if dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR")); dir != "" {
+		if data, err := os.ReadFile(filepath.Join(dir, "tls.key")); err == nil && len(data) > 0 {
+			sum := sha256.Sum256(append([]byte("hanzo-pubsub-zapdb-aes256-v1:"), data...))
+			return sum[:]
+		}
+	}
+	return nil
 }
