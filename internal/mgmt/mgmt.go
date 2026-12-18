@@ -9,22 +9,26 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
-	"lux.network/zap"
 	"hanzo.ai/pubsub/internal/consensus"
 	"hanzo.ai/pubsub/internal/store"
+	"hanzo.ai/pubsub/quasarha"
 	"hanzo.ai/pubsub/server"
 	"hanzo.ai/pubsub-go"
 	"hanzo.ai/pubsub-go/jetstream"
+	"lux.network/zap"
 )
 
 // ZAP opcodes for control plane operations.
@@ -73,9 +77,20 @@ const (
 // Config configures the management server.
 type Config struct {
 	NATSServer *server.Server
-	ZAPPort    int
-	HTTPPort   int
-	Logger     *slog.Logger
+	// ServerOpts optionally provides the parsed broker options so the
+	// in-process management client can authenticate against multi-account
+	// or password/token-protected server configs without static secrets.
+	ServerOpts *server.Options
+	// NATSOpts optionally overrides or augments the nats.Option list used
+	// by the in-process management client.
+	NATSOpts []nats.Option
+	ZAPPort  int
+	HTTPPort int
+	// ZAPTLS configures TLS (for example Pure-PQ mTLS from HANZO_PQ_TLS_DIR)
+	// on the ZAP management listener. When nil and HANZO_PQ_TLS_DIR is set,
+	// Pure-PQ mTLS credentials are loaded from that directory automatically.
+	ZAPTLS *tls.Config
+	Logger *slog.Logger
 
 	// Quasar enables PQ consensus on stream operations.
 	Quasar *consensus.Config
@@ -97,10 +112,13 @@ type Config struct {
 // Server is the management server providing ZAP transport and HTTP routes.
 type Server struct {
 	ns         *server.Server
+	serverOpts *server.Options
+	natsOpts   []nats.Option
 	nc         *nats.Conn
 	js         jetstream.JetStream
 	zapNode    *zap.Node
 	zapPort    int
+	zapTLS     *tls.Config
 	httpPort   int
 	httpServer *http.Server
 	httpLn     net.Listener
@@ -128,7 +146,10 @@ func New(cfg Config) *Server {
 
 	return &Server{
 		ns:         cfg.NATSServer,
+		serverOpts: cfg.ServerOpts,
+		natsOpts:   cfg.NATSOpts,
 		zapPort:    cfg.ZAPPort,
+		zapTLS:     cfg.ZAPTLS,
 		httpPort:   cfg.HTTPPort,
 		logger:     cfg.Logger,
 		quasarCfg:  cfg.Quasar,
@@ -141,27 +162,53 @@ func New(cfg Config) *Server {
 // Start starts the ZAP listener and HTTP management server.
 // Must be called after the NATS server is ready to accept connections.
 func (s *Server) Start() error {
-	// Connect to the NATS server as an internal client
-	nc, err := nats.Connect(s.ns.ClientURL(), nats.InProcessServer(s.ns))
-	if err != nil {
-		return fmt.Errorf("mgmt: nats connect: %w", err)
-	}
-	s.nc = nc
-
-	if s.ns.JetStreamEnabled() {
-		js, err := jetstream.New(nc)
+	// Connect to the NATS server as an internal in-process client.
+	// Always use nats.DefaultURL (nats://...) rather than s.ns.ClientURL()
+	// because ClientURL returns tls://0.0.0.0:4222 when TLS is enabled, which
+	// forces TLS over the in-memory net.Pipe() and fails SAN validation on
+	// 0.0.0.0. The broker already exempts in-process pipes from client TLS.
+	connectOpts, unresolvedAuth := s.inProcessNATSOptions()
+	if !unresolvedAuth {
+		nc, err := nats.Connect(nats.DefaultURL, connectOpts...)
 		if err != nil {
-			nc.Close()
-			return fmt.Errorf("mgmt: jetstream init: %w", err)
+			return fmt.Errorf("mgmt: nats connect: %w", err)
 		}
-		s.js = js
+		s.nc = nc
+
+		if s.ns.JetStreamEnabled() {
+			js, err := jetstream.New(nc)
+			if err != nil {
+				nc.Close()
+				s.nc = nil
+				return fmt.Errorf("mgmt: jetstream init: %w", err)
+			}
+			s.js = js
+		}
+	} else {
+		s.logger.Warn("in-process NATS credentials unavailable (hashed/JWT/custom auth); starting ZAP/HTTP management without internal NATS client")
+	}
+
+	closeOnErr := func() {
+		if s.quasar != nil {
+			s.quasar.Stop()
+			s.quasar = nil
+		}
+		if s.store != nil {
+			s.store.Close()
+			s.store = nil
+		}
+		if s.nc != nil {
+			s.nc.Close()
+			s.nc = nil
+		}
+		s.js = nil
 	}
 
 	// Initialize zapdb store if configured
 	if s.storeCfg != nil {
 		st, err := store.Open(*s.storeCfg)
 		if err != nil {
-			s.nc.Close()
+			closeOnErr()
 			return fmt.Errorf("mgmt: zapdb store: %w", err)
 		}
 		s.store = st
@@ -175,17 +222,11 @@ func (s *Server) Start() error {
 		}
 		qu, err := consensus.New(*s.quasarCfg)
 		if err != nil {
-			if s.store != nil {
-				s.store.Close()
-			}
-			s.nc.Close()
+			closeOnErr()
 			return fmt.Errorf("mgmt: quasar init: %w", err)
 		}
 		if err := qu.Start(context.Background()); err != nil {
-			if s.store != nil {
-				s.store.Close()
-			}
-			s.nc.Close()
+			closeOnErr()
 			return fmt.Errorf("mgmt: quasar start: %w", err)
 		}
 		// Connect static peers
@@ -201,6 +242,19 @@ func (s *Server) Start() error {
 			"peers", len(s.quasarCfg.ZAPPeers))
 	}
 
+	// Configure Pure-PQ mTLS on the ZAP management listener when HANZO_PQ_TLS_DIR
+	// is set (or explicit ZAPTLS was supplied).
+	zapTLS := s.zapTLS
+	if zapTLS == nil {
+		var err error
+		zapTLS, err = loadZAPTLSFromEnv()
+		if err != nil {
+			closeOnErr()
+			return fmt.Errorf("mgmt: zap pq tls: %w", err)
+		}
+		s.zapTLS = zapTLS
+	}
+
 	// Start ZAP node
 	s.zapNode = zap.NewNode(zap.NodeConfig{
 		NodeID:      "pubsub-mgmt",
@@ -208,14 +262,15 @@ func (s *Server) Start() error {
 		Port:        s.zapPort,
 		Logger:      s.logger,
 		NoDiscovery: true,
+		TLS:         s.zapTLS,
 	})
 	s.registerZAPHandlers()
 
 	if err := s.zapNode.Start(); err != nil {
-		nc.Close()
+		closeOnErr()
 		return fmt.Errorf("mgmt: zap start: %w", err)
 	}
-	s.logger.Info("management ZAP listener started", "port", s.zapPort)
+	s.logger.Info("management ZAP listener started", "port", s.zapPort, "pq_mtls", s.zapTLS != nil)
 
 	// Start HTTP (with auth middleware when token is configured)
 	mux := http.NewServeMux()
@@ -239,7 +294,7 @@ func (s *Server) Start() error {
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", s.httpPort))
 	if err != nil {
 		s.zapNode.Stop()
-		nc.Close()
+		closeOnErr()
 		return fmt.Errorf("mgmt: http listen: %w", err)
 	}
 	s.httpLn = ln
@@ -366,6 +421,9 @@ func (s *Server) zapPublish(_ context.Context, _ string, msg *zap.Message) (*zap
 
 	if subject == "" {
 		return zapError("subject required")
+	}
+	if s.nc == nil {
+		return zapError("in-process nats client not connected")
 	}
 
 	if err := s.nc.Publish(subject, payload); err != nil {
@@ -790,4 +848,122 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+func (s *Server) inProcessNATSOptions() ([]nats.Option, bool) {
+	opts := []nats.Option{
+		nats.InProcessServer(s.ns),
+		nats.Name("pubsub-mgmt"),
+		nats.DontRandomize(),
+	}
+	if len(s.natsOpts) > 0 {
+		return append(opts, s.natsOpts...), false
+	}
+	authOpt, unresolved := selectInProcessAuth(s.serverOpts, s.ns.JetStreamEnabled())
+	if authOpt != nil {
+		opts = append(opts, authOpt)
+	}
+	return opts, unresolved
+}
+
+func selectInProcessAuth(o *server.Options, jsEnabled bool) (nats.Option, bool) {
+	if o == nil {
+		return nil, false
+	}
+	if o.NoAuthUser != "" {
+		return nil, false
+	}
+	if o.Username != "" {
+		if isHashedSecret(o.Password) {
+			return nil, true
+		}
+		return nats.UserInfo(o.Username, o.Password), false
+	}
+	if o.Authorization != "" {
+		if isHashedSecret(o.Authorization) {
+			return nil, true
+		}
+		return nats.Token(o.Authorization), false
+	}
+	if len(o.Users) > 0 {
+		if u := pickInProcessUser(o.Users, o.SystemAccount, jsEnabled); u != nil {
+			return nats.UserInfo(u.Username, u.Password), false
+		}
+		return nil, true
+	}
+	if len(o.Nkeys) > 0 || len(o.TrustedOperators) > 0 || o.AuthCallout != nil || o.CustomClientAuthentication != nil || len(o.Accounts) > 0 {
+		return nil, true
+	}
+	return nil, false
+}
+
+func pickInProcessUser(users []*server.User, sysAccount string, jsEnabled bool) *server.User {
+	wantUser := strings.TrimSpace(os.Getenv("PUBSUB_MGMT_USER"))
+	wantAccount := strings.TrimSpace(os.Getenv("PUBSUB_MGMT_ACCOUNT"))
+
+	var (
+		matchUser    *server.User
+		matchAccount *server.User
+		jsNonSys     *server.User
+		nonSys       *server.User
+		fallback     *server.User
+	)
+
+	for _, u := range users {
+		if u == nil || u.Username == "" || isHashedSecret(u.Password) {
+			continue
+		}
+		accName := ""
+		if u.Account != nil {
+			accName = u.Account.GetName()
+		}
+		isSys := accName != "" && (accName == sysAccount || accName == "$SYS")
+
+		if wantUser != "" && u.Username == wantUser && matchUser == nil {
+			matchUser = u
+		}
+		if wantAccount != "" && accName == wantAccount && matchAccount == nil {
+			matchAccount = u
+		}
+		if jsEnabled && !isSys && u.Account != nil && u.Account.JetStreamEnabled() && jsNonSys == nil {
+			jsNonSys = u
+		}
+		if !isSys && nonSys == nil {
+			nonSys = u
+		}
+		if fallback == nil {
+			fallback = u
+		}
+	}
+
+	switch {
+	case matchUser != nil:
+		return matchUser
+	case matchAccount != nil:
+		return matchAccount
+	case jsNonSys != nil:
+		return jsNonSys
+	case nonSys != nil:
+		return nonSys
+	default:
+		return fallback
+	}
+}
+
+func isHashedSecret(v string) bool {
+	return strings.HasPrefix(v, "$2a$") || strings.HasPrefix(v, "$2b$") || strings.HasPrefix(v, "$2y$")
+}
+
+func loadZAPTLSFromEnv() (*tls.Config, error) {
+	dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR"))
+	if dir == "" {
+		return nil, nil
+	}
+	return quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
+		CertFile:          filepath.Join(dir, "tls.crt"),
+		KeyFile:           filepath.Join(dir, "tls.key"),
+		CAFile:            filepath.Join(dir, "ca.crt"),
+		RequireClientCert: true,
+		StrictPurePQ:      true,
+	})
 }
