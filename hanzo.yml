@@ -1,8 +1,8 @@
 # Canonical CI/CD config for hanzoai/pubsub — the one file both the hanzoai/ci
 # reusable (.hanzo/workflows/cicd.yml) and platform.hanzo.ai read.
 #
-# The gate compiles and vets EVERYTHING, then runs the suites that need no
-# cluster: config parsing, the internal packages, the logger, and the embedded
+# The gate compiles and vets EVERYTHING, then runs the in-process Quasar
+# failover suite and checks config parsing, the internal packages, the logger, and the embedded
 # server. That split is the point. ./server holds 87 test files that stand up
 # real routes, JetStream stores and MQTT sessions — the repo's own workflows
 # give them 60-minute timeouts, `-p 1`, and separate scheduled runs for exactly
@@ -30,4 +30,6 @@ test:
       sources=$(go list -f '{{range .GoFiles}}{{println .}}{{end}}' ./server)
       echo "$sources" | grep -qx quasar_node.go
       if echo "$sources" | grep -Eq '^(legacy_)?raft\.go$'; then exit 1; fi
-      go test -count=1 ./conf/... ./internal/... ./logger/... ./embed/... ./quasarha/... ./cmd/...
+      deps=$(go list -deps . ./cmd/...)
+      if echo "$deps" | grep -Eq '^(hanzo.ai/pubsub/internal/consensus|hanzo.ai/ha/lease|lux.network/consensus/protocol/quasar|go.etcd.io/(raft|etcd/(server|raft)))(/|$)'; then exit 1; fi
+      go test -count=1 . ./conf/... ./internal/... ./logger/... ./embed/... ./quasarha/... ./cmd/...

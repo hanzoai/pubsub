@@ -47,9 +47,9 @@ import (
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/logger"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/logger"
 )
 
 const (
@@ -332,8 +332,9 @@ type Server struct {
 	cn   string
 
 	// For registering raft nodes with the server.
-	rnMu      sync.RWMutex
-	raftNodes map[string]RaftNode
+	rnMu        sync.RWMutex
+	raftNodes   map[string]RaftNode
+	quasarStore quasarStorePool // One Quasar transport per broker, shared by all groups.
 
 	// For mapping from a raft node name back to a server name and cluster. Node has to be in the same domain.
 	nodeToInfo sync.Map

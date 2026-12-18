@@ -20,6 +20,13 @@ Hanzo PubSub is a lightweight, high-performance messaging system designed for cl
 - **Object Store** - Store and retrieve large objects efficiently
 - **Clustering** - Horizontal scaling with automatic failover
 
+## Clustered JetStream
+
+The existing hanzod Quasar quorum orders replicated JetStream commits.
+See [Quasar HA setup and qualification](doc/quasar-jetstream.md) before
+starting a cluster. Restore existing Raft-backed data into a separate
+cluster. A rolling upgrade over old stores is unsupported.
+
 ## Quick Start
 
 ### Docker

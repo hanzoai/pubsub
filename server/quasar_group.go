@@ -5,6 +5,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,7 +27,7 @@ func (n *quasarNode) live() bool {
 	return n.ctx.Err() == nil && n.writeErr == nil && time.Since(n.lastContact) < quasarExpiry
 }
 func (n *quasarNode) isLeader() bool {
-	return n.live() && n.active && n.hasPeers() && n.h.Session == n.session && !n.observer && !n.paused && !n.yield
+	return n.live() && n.active && n.h.Owner == n.id && n.h.Session == n.session && !n.observer && !n.paused && !n.yield
 }
 func (n *quasarNode) Leader() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.isLeader() }
 func (n *quasarNode) State() RaftState {
@@ -43,13 +44,7 @@ func (n *quasarNode) State() RaftState {
 func (n *quasarNode) GroupLeader() string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.live() || n.h.Owner == n.id && !n.isLeader() {
-		return ""
-	}
-	if n.h.Owner != n.id && time.Since(n.peers[n.h.Owner].observed) > quasarExpiry {
-		return ""
-	}
-	return n.h.Owner
+	return n.groupLeaderLocked()
 }
 func (n *quasarNode) LeaderSince() *time.Time {
 	n.mu.Lock()
@@ -67,7 +62,7 @@ func (n *quasarNode) HadPreviousLeader() bool {
 	return n.h.Epoch != 0
 }
 func (n *quasarNode) Term() uint64 { n.mu.Lock(); defer n.mu.Unlock(); return n.h.Epoch }
-func (n *quasarNode) Quorum() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.live() && n.hasPeers() }
+func (n *quasarNode) Quorum() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.live() }
 func (n *quasarNode) Current() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -173,6 +168,20 @@ func (n *quasarNode) ForwardProposal(data []byte) error {
 	n.s.sendInternalMsgLocked(n.forwardSubject()+"."+leader, "", nil, bytes.Clone(data))
 	return nil
 }
+func (n *quasarNode) progressSubject() string { return "$QJS.P." + quasarDigest([]byte(n.log.prefix)) }
+
+func (n *quasarNode) observeProgress(data []byte) {
+	var p quasarProgress
+	if len(data) > 256 || json.Unmarshal(data, &p) != nil || p.Peer == n.id {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if slices.Contains(n.h.Members, p.Peer) {
+		n.peers[p.Peer] = quasarSeen{p, time.Now()}
+	}
+}
+
 func (n *quasarNode) RecreateInternalSubs() error {
 	if n.ctx.Err() != nil {
 		return errNodeClosed
@@ -185,18 +194,25 @@ func (n *quasarNode) RecreateInternalSubs() error {
 	if err != nil {
 		return err
 	}
+	progress, err := n.s.sysSubscribe(n.progressSubject(), func(_ *subscription, _ *client, _ *Account, _, _ string, data []byte) {
+		n.observeProgress(data)
+	})
+	if err != nil {
+		n.s.sysUnsubscribe(sub)
+		return err
+	}
 	n.mu.Lock()
 	if n.ctx.Err() != nil {
 		n.mu.Unlock()
 		n.s.sysUnsubscribe(sub)
+		n.s.sysUnsubscribe(progress)
 		return errNodeClosed
 	}
-	old := n.sub
-	n.sub = sub
+	old, oldProgress := n.sub, n.progressSub
+	n.sub, n.progressSub = sub, progress
 	n.mu.Unlock()
-	if old != nil {
-		n.s.sysUnsubscribe(old)
-	}
+	n.s.sysUnsubscribe(old)
+	n.s.sysUnsubscribe(oldProgress)
 	return nil
 }
 

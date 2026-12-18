@@ -4128,6 +4128,7 @@ func (s *Server) profilez(opts *ProfilezOptions) *ProfilezStatus {
 }
 
 type RaftzGroup struct {
+	Backend       string                    `json:"backend,omitempty"`
 	ID            string                    `json:"id"`
 	State         string                    `json:"state"`
 	Size          int                       `json:"size"`
@@ -4235,7 +4236,8 @@ func (n *quasarNode) raftzGroup(s *Server) RaftzGroup {
 		ID:            n.ID(),
 		State:         n.State().String(),
 		Size:          size,
-		QuorumNeeded:  quasarGroupThreshold(size),
+		Backend:       quasarBackend,
+		QuorumNeeded:  1, // one broker may serve while hanzod has quorum
 		Observer:      n.IsObserver(),
 		Committed:     commit,
 		Applied:       applied,

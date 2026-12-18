@@ -1,10 +1,8 @@
 // Copyright 2026 Hanzo AI Inc. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-// Package quasarha converges Hanzo PubSub onto unified Quasar HA coordination
-// (hanzo.ai/ha fenced leader leases, monotonic epochs, fail-closed quorum-loss
-// demotion, and HTTP probes) and 100% pure Post-Quantum TLS 1.3
-// (ML-KEM-1024 key exchange + FIPS 204 ML-DSA certificates).
+// Package quasarha projects Hanzo PubSub metadata leadership onto read-only
+// HA probes and provides post-quantum TLS 1.3 transport for the cluster.
 package quasarha
 
 import (
@@ -277,8 +275,8 @@ type PQProxyConfig struct {
 	StrictPurePQ     bool
 	HandshakeTimeout time.Duration
 	DialTimeout      time.Duration
-	// RequirePrimary optionally gates inbound proxied traffic on active fenced
-	// leadership; when non-nil and not primary, connections fail closed.
+	// RequirePrimary gates new sessions on the live metadata role.
+	// Quasar checks write authority separately at commit time.
 	RequirePrimary *Supervisor
 	Logger         *slog.Logger
 }
@@ -423,8 +421,7 @@ func (p *PQProxy) Close() error {
 }
 
 // DrainActiveConns closes all currently active proxied connections without
-// closing the listener. Useful as an OnDemote hook so deposed primaries
-// immediately sever stale-epoch sessions.
+// closing the listener. Call it when the broker loses its primary role.
 func (p *PQProxy) DrainActiveConns() {
 	p.mu.Lock()
 	active := make([]net.Conn, 0, len(p.conns))

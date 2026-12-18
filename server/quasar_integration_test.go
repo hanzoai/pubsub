@@ -26,8 +26,9 @@ import (
 // One linearizable keyspace shared by all brokers, including their restarts.
 // Copy both ways so clients can't mutate committed state without a CAS.
 type quasarClusterKV struct {
-	mu   sync.Mutex
-	data map[string][]byte
+	mu          sync.Mutex
+	data        map[string][]byte
+	unavailable bool
 }
 
 func (kv *quasarClusterKV) Get(ctx context.Context, key string) ([]byte, error) {
@@ -35,6 +36,9 @@ func (kv *quasarClusterKV) Get(ctx context.Context, key string) ([]byte, error) 
 	defer kv.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if kv.unavailable {
+		return nil, fmt.Errorf("Quasar quorum unavailable")
 	}
 	return bytes.Clone(kv.data[key]), nil
 }
@@ -44,6 +48,9 @@ func (kv *quasarClusterKV) CAS(ctx context.Context, key string, old, next []byte
 	defer kv.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if kv.unavailable {
+		return false, fmt.Errorf("Quasar quorum unavailable")
 	}
 	current, exists := kv.data[key]
 	if exists != (old != nil) || !bytes.Equal(current, old) {
@@ -79,9 +86,9 @@ func TestQuasarClusterEncryptedKineFailover(t *testing.T) {
 	aead, err := quasarCipher()
 	require_NoError(t, err)
 
-	// Each group owns its client and can close it independently. All connections
+	// Each broker shares one client across all its groups. All connections
 	// terminate at the same in-process Kine endpoint over TLS 1.3 with mTLS.
-	cfg, fixture := quasarKineConfig(t, true)
+	cfg, fixture := quasarScopedKineConfig(t, true)
 	payloads := runQuasarClusterFailover(t, func() (QuasarKV, error) {
 		cli, err := clientv3.New(cfg)
 		if err != nil {
@@ -98,11 +105,9 @@ func TestQuasarClusterEncryptedKineFailover(t *testing.T) {
 	checkQuasarClusterLogs(t, snapshot, aead, payloads)
 }
 
-func runQuasarClusterFailover(t *testing.T, factory func() (QuasarKV, error)) []string {
+func startQuasarCluster(t *testing.T, c *cluster, factory func() (QuasarKV, error)) {
 	t.Helper()
 	peers := []string{"Q-1", "Q-2", "Q-3"}
-	c := &cluster{t: t, name: "QUASAR"}
-	defer c.shutdown()
 
 	// Reserve distinct loopback route addresses for the explicit mesh.
 	var listeners []net.Listener
@@ -134,6 +139,66 @@ func runQuasarClusterFailover(t *testing.T, factory func() (QuasarKV, error)) []
 	}
 	c.checkClusterFormed()
 	c.waitOnClusterReady()
+}
+
+func quasarPublishAndAck(t *testing.T, js nats.JetStreamContext, streamName, subject, durable string, seq uint64, payload string) {
+	t.Helper()
+	pa, err := js.Publish(subject, []byte(payload))
+	require_NoError(t, err)
+	require_Equal(t, pa.Sequence, seq)
+	sub, err := js.PullSubscribe(subject, durable, nats.Bind(streamName, durable))
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+	msgs, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_Equal(t, len(msgs), 1)
+	require_Equal(t, string(msgs[0].Data), payload)
+	require_NoError(t, msgs[0].AckSync())
+}
+
+// Inspect every replica's local store. A client read alone can hit the live leader.
+func waitForQuasarReplicas(t *testing.T, c *cluster, streamName, subject, durable string, payloads ...string) {
+	t.Helper()
+	last := uint64(len(payloads))
+	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+		for _, s := range c.servers {
+			mset, err := s.GlobalAccount().lookupStream(streamName)
+			if err != nil {
+				return fmt.Errorf("%s stream: %w", s.Name(), err)
+			}
+			if state := mset.state(); state.Msgs != last || state.LastSeq != last {
+				return fmt.Errorf("%s stream: %+v", s.Name(), state)
+			}
+			for i, want := range payloads {
+				msg, err := mset.store.LoadMsg(uint64(i+1), nil)
+				if err != nil {
+					return fmt.Errorf("%s load message %d: %w", s.Name(), i+1, err)
+				}
+				if msg.subj != subject || string(msg.msg) != want {
+					return fmt.Errorf("%s message %d: got %q %q", s.Name(), i+1, msg.subj, msg.msg)
+				}
+			}
+			o := mset.lookupConsumer(durable)
+			if o == nil {
+				return fmt.Errorf("%s missing durable %s", s.Name(), durable)
+			}
+			state, err := o.store.State()
+			if err != nil {
+				return err
+			}
+			if state.AckFloor.Stream != last || state.AckFloor.Consumer != last || len(state.Pending) != 0 {
+				return fmt.Errorf("%s consumer: %+v", s.Name(), state)
+			}
+		}
+		return nil
+	})
+}
+
+func runQuasarClusterFailover(t *testing.T, factory func() (QuasarKV, error)) []string {
+	t.Helper()
+	c := &cluster{t: t, name: "QUASAR"}
+	defer c.shutdown()
+	startQuasarCluster(t, c, factory)
 
 	const streamName, subject, durable = "EVENTS", "events.new", "WORKER"
 	const before, during, after = "before failover", "during failover", "after restart"
@@ -147,20 +212,6 @@ func runQuasarClusterFailover(t *testing.T, factory func() (QuasarKV, error)) []
 		Durable: durable, FilterSubject: subject, AckPolicy: nats.AckExplicitPolicy, Replicas: 3,
 	})
 	require_NoError(t, err)
-	publishAndAck := func(js nats.JetStreamContext, seq uint64, payload string) {
-		t.Helper()
-		pa, err := js.Publish(subject, []byte(payload))
-		require_NoError(t, err)
-		require_Equal(t, pa.Sequence, seq)
-		sub, err := js.PullSubscribe(subject, durable, nats.Bind(streamName, durable))
-		require_NoError(t, err)
-		defer sub.Unsubscribe()
-		msgs, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
-		require_NoError(t, err)
-		require_Equal(t, len(msgs), 1)
-		require_Equal(t, string(msgs[0].Data), payload)
-		require_NoError(t, msgs[0].AckSync())
-	}
 	// Unsupported reconfiguration must fail without poisoning the assignment.
 	if _, err := js.UpdateStream(&nats.StreamConfig{
 		Name: streamName, Subjects: []string{subject}, Storage: nats.FileStorage, Replicas: 1,
@@ -172,7 +223,7 @@ func runQuasarClusterFailover(t *testing.T, factory func() (QuasarKV, error)) []
 	}); err == nil || !strings.Contains(err.Error(), "membership changes") {
 		t.Fatalf("unexpected consumer resize response: %v", err)
 	}
-	publishAndAck(js, 1, before)
+	quasarPublishAndAck(t, js, streamName, subject, durable, 1, before)
 	nc.Close()
 
 	// Stop the actual stream leader and write while it is still down.
@@ -187,53 +238,16 @@ func runQuasarClusterFailover(t *testing.T, factory func() (QuasarKV, error)) []
 	require_NotEqual(t, leader, old)
 	nc, js = jsClientConnect(t, leader)
 	defer nc.Close()
-	publishAndAck(js, 2, during)
+	quasarPublishAndAck(t, js, streamName, subject, durable, 2, during)
 	nc.Close()
 
-	// Retain the factory and data directories across restarts. Check local
-	// stores because a successful client read could just use the live leader.
-	waitForReplicas := func() {
-		t.Helper()
-		checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
-			for _, s := range c.servers {
-				mset, err := s.GlobalAccount().lookupStream(streamName)
-				if err != nil {
-					return fmt.Errorf("%s stream: %w", s.Name(), err)
-				}
-				if state := mset.state(); state.Msgs != 2 || state.LastSeq != 2 {
-					return fmt.Errorf("%s stream: %+v", s.Name(), state)
-				}
-				for i, want := range []string{before, during} {
-					msg, err := mset.store.LoadMsg(uint64(i+1), nil)
-					if err != nil {
-						return fmt.Errorf("%s load message %d: %w", s.Name(), i+1, err)
-					}
-					if msg.subj != subject || string(msg.msg) != want {
-						return fmt.Errorf("%s message %d: got %q %q", s.Name(), i+1, msg.subj, msg.msg)
-					}
-				}
-				o := mset.lookupConsumer(durable)
-				if o == nil {
-					return fmt.Errorf("%s missing durable %s", s.Name(), durable)
-				}
-				state, err := o.store.State()
-				if err != nil {
-					return err
-				}
-				if state.AckFloor.Stream != 2 || state.AckFloor.Consumer != 2 || len(state.Pending) != 0 {
-					return fmt.Errorf("%s consumer: %+v", s.Name(), state)
-				}
-			}
-			return nil
-		})
-	}
 	c.restartAllSamePorts()
 	c.checkClusterFormed()
-	waitForReplicas()
+	waitForQuasarReplicas(t, c, streamName, subject, durable, before, during)
 	c.stopAll()
 	c.restartAllSamePorts()
 	c.checkClusterFormed()
-	waitForReplicas()
+	waitForQuasarReplicas(t, c, streamName, subject, durable, before, during)
 	// A warm restart can conceal missing committed state. Replace every
 	// broker's local directory, retaining only the external Quasar keyspace.
 	c.stopAll()
@@ -242,12 +256,12 @@ func runQuasarClusterFailover(t *testing.T, factory func() (QuasarKV, error)) []
 	}
 	c.restartAllSamePorts()
 	c.checkClusterFormed()
-	waitForReplicas()
+	waitForQuasarReplicas(t, c, streamName, subject, durable, before, during)
 	c.waitOnStreamLeader(globalAccountName, streamName)
 	c.waitOnConsumerLeader(globalAccountName, streamName, durable)
 	nc, js = jsClientConnect(t, c.leader())
 	defer nc.Close()
-	publishAndAck(js, 3, after)
+	quasarPublishAndAck(t, js, streamName, subject, durable, 3, after)
 	return []string{before, during, after}
 }
 
@@ -297,4 +311,99 @@ func checkQuasarClusterLogs(t *testing.T, snapshot map[string][]byte, aead ciphe
 			t.Fatalf("missing message %q from committed Quasar logs", payload)
 		}
 	}
+}
+
+// An assigned broker can recover R3 state and serve alone as long as the
+// external Quasar quorum remains available. No second broker vote is required.
+func TestQuasarSingleBrokerRecovery(t *testing.T) {
+	t.Setenv("PUBSUB_QUASAR_KEY_FILE", "")
+	kv := &quasarClusterKV{data: make(map[string][]byte)}
+	c := &cluster{t: t, name: "QUASAR"}
+	defer c.shutdown()
+	startQuasarCluster(t, c, func() (QuasarKV, error) { return kv, nil })
+	const stream, subject, durable = "SINGLE", "single.event", "READER"
+	nc, js := jsClientConnect(t, c.leader())
+	defer nc.Close()
+	_, err := js.AddStream(&nats.StreamConfig{
+		Name: stream, Subjects: []string{subject}, Storage: nats.FileStorage, Replicas: 3,
+	})
+	require_NoError(t, err)
+	_, err = js.AddConsumer(stream, &nats.ConsumerConfig{
+		Durable: durable, FilterSubject: subject, AckPolicy: nats.AckExplicitPolicy, Replicas: 3,
+	})
+	require_NoError(t, err)
+	quasarPublishAndAck(t, js, stream, subject, durable, 1, "before")
+	nc.Close()
+
+	// Boot only a former follower with fresh local storage. Preserve its
+	// three-member assignment and leave both other brokers completely down.
+	i := 0
+	if c.servers[i] == c.streamLeader(globalAccountName, stream) {
+		i++
+	}
+	c.stopAll()
+	c.opts[i].StoreDir = t.TempDir()
+	s := RunServer(c.opts[i])
+	c.servers[i] = s
+	waitForAuthority := func(want bool) {
+		t.Helper()
+		checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+			meta := s.JetStreamIsLeader()
+			writer := s.JetStreamIsStreamLeader(globalAccountName, stream)
+			consumer := s.JetStreamIsConsumerLeader(globalAccountName, stream, durable)
+			if meta != want || writer != want || consumer != want {
+				return fmt.Errorf("expected leadership %t, got metadata=%t stream=%t consumer=%t", want, meta, writer, consumer)
+			}
+			ha := s.QuasarHAStatus()
+			if !ha.Enabled || ha.Backend != "hanzod-quasar" || ha.Primary != want || ha.Healthy != want ||
+				(want && ha.Leader != s.Name()) || (!want && ha.Leader != "") {
+				return fmt.Errorf("HA view disagrees with leadership %t: %+v", want, ha)
+			}
+			if want && !s.GlobalAccount().SubscriptionInterest(subject) {
+				return fmt.Errorf("writer has not resumed subscription to %s", subject)
+			}
+			return nil
+		})
+	}
+	waitForAuthority(true)
+	epoch := s.QuasarHAStatus().Epoch
+	require_True(t, epoch > 0)
+	nc, js = jsClientConnect(t, s, nats.NoReconnect())
+	defer nc.Close()
+	quasarPublishAndAck(t, js, stream, subject, durable, 2, "alone")
+	si, err := js.StreamInfo(stream)
+	require_NoError(t, err)
+	require_Equal(t, si.Config.Replicas, 3)
+	ci, err := js.ConsumerInfo(stream, durable)
+	require_NoError(t, err)
+	require_Equal(t, ci.Config.Replicas, 3)
+
+	// Withdraw the authoritative store, including reads and writes. A client
+	// cannot receive an ACK, and no queued publish may leak into the next epoch.
+	kv.mu.Lock()
+	kv.unavailable = true
+	before := maps.Clone(kv.data)
+	kv.mu.Unlock()
+	if ack, err := js.Publish(subject, []byte("uncommitted"), nats.RetryAttempts(0), nats.AckWait(time.Second)); err == nil || ack != nil {
+		t.Fatalf("publish succeeded without Quasar quorum: ack=%v err=%v", ack, err)
+	}
+	require_True(t, nc.IsConnected())
+	waitForAuthority(false)
+	kv.mu.Lock()
+	unchanged := maps.EqualFunc(before, kv.data, bytes.Equal)
+	kv.unavailable = false
+	kv.mu.Unlock()
+	require_True(t, unchanged)
+	waitForAuthority(true)
+	if current := s.QuasarHAStatus().Epoch; current <= epoch {
+		t.Fatalf("broker resumed without a fresh Quasar epoch: before=%d after=%d", epoch, current)
+	}
+	quasarPublishAndAck(t, js, stream, subject, durable, 3, "recovered")
+	nc.Close()
+
+	// Both lagging brokers must independently replay the acknowledged
+	// publishes and durable progress without recording the failed attempt.
+	c.restartAllSamePorts()
+	c.checkClusterFormed()
+	waitForQuasarReplicas(t, c, stream, subject, durable, "before", "alone", "recovered")
 }

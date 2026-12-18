@@ -591,7 +591,8 @@ type Options struct {
 	// configDigest represents the state of configuration.
 	configDigest string
 
-	// QuasarStore supplies an isolated, linearizable store for embedded servers.
+	// QuasarStore opens one concurrency-safe, linearizable store shared by
+	// every group in this broker. It closes when the final group stops.
 	// Each call must return a separately closable handle to the same cluster.
 	QuasarStore func() (QuasarKV, error) `json:"-"`
 	QuasarPeers []string                 `json:"-"`

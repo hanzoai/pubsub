@@ -6,13 +6,58 @@ Missing configuration or an unavailable authoritative store blocks startup or
 fences the affected group. There is no runtime Raft fallback. A standalone
 broker or a single-replica stream cannot demonstrate replicated failover.
 
-## Isolated deployment
+## One Quasar authority
 
-Use a dedicated **Quasar-backed hanzod Kine quorum**. All endpoints must serve
-the same durable, linearizable keyspace and support atomic revision comparisons.
-Exclude the shared k3s datastore, plaintext listeners and standalone etcd.
-The v3 client implements the wire protocol. Verify the actual backend and
-quorum membership independently before testing.
+Use the **existing hanzod Quasar quorum** for all groups. Brokers share one
+client per process. Each metadata, replicated stream or replicated consumer
+group has a fenced owner and a committed head in that same keyspace. Different
+groups may have different owners. Only a successful conditional revision
+update can advance a group's head. The old validator on port 9223 and the
+independent primary lease have been removed. Do not run a legacy pubsubha
+sidecar or create a second quorum.
+
+R3 still assigns three local copies. One assigned broker can recover and
+serve an existing replicated group if the hanzod quorum remains available.
+Loss of the external quorum stops commits even when every broker is up.
+Broker progress notifications on the system account are monitoring data.
+They have no vote. New placements still need enough eligible peers.
+Standalone and single-replica data remain local.
+
+## Scoped access to hanzod
+
+Build the gateway separately from the broker and run one alongside **each
+existing hanzod** in its own host network namespace. The gateway stores no
+data, holds no log encryption key and makes no election decisions. Its only
+upstream is the local hanzod Kine listener on a loopback IP. The broker's
+v3 client uses the Kine wire format. Never point it at an etcd server or
+grant it access to the Kubernetes control-plane keyspace.
+
+Example for one staging host with an authorized broker CA and DNS SANs
+
+```sh
+CGO_ENABLED=0 go build -trimpath -o pubsub-quasar-gateway ./cmd/pubsub-quasar-gateway
+./pubsub-quasar-gateway -listen 192.0.2.10:9233 -hanzod 127.0.0.1:2379 \
+  -cert /run/secrets/gateway/cert.pem -key /run/secrets/gateway/key.pem \
+  -client-ca /run/secrets/gateway/broker-ca.pem \
+  -brokers js-a.example.test,js-b.example.test,js-c.example.test
+```
+
+Restrict gateway access to the brokers. Keep the raw listener private.
+Require exact broker DNS SANs and a dedicated CA. The gateway admits current
+point reads and revision-checked transactions only under
+`/hanzo/data.pubsub/v1/<group digest>/`. Chunks are create-only. Protect the
+gateway host itself because its local hanzod listener has wider authority.
+Use separate credentials and isolated keyspaces for qualification and
+production. Each gateway's authorized brokers share access to its allowed
+namespace. Do not mix tenants or untrusted test brokers in this scope.
+
+Independently verify that all endpoints reach the same quorum and that it
+has the intended validator set, durability settings and linearizable
+read barriers. Qualify sustained throughput, storage growth and recovery
+against the existing control-plane load. A TLS handshake cannot establish
+these properties.
+
+## Isolated deployment
 
 Configure a new JetStream cluster with its own name, routes, authenticated
 system account and empty per-broker store directories. Keep legacy brokers
@@ -23,7 +68,7 @@ Example broker environment for a three-member staging cluster
 
 ```sh
 export PUBSUB_QUASAR_MEMBERS=js-a,js-b,js-c
-export PUBSUB_HA_ENDPOINTS=https://q1.example.test:2379,https://q2.example.test:2379,https://q3.example.test:2379
+export PUBSUB_HA_ENDPOINTS=https://q1.example.test:9233,https://q2.example.test:9233,https://q3.example.test:9233
 export PUBSUB_HA_STORE_TLS_CA=/run/secrets/quasar/ca.pem
 export PUBSUB_HA_STORE_TLS_CERT=/run/secrets/quasar/client.pem
 export PUBSUB_HA_STORE_TLS_KEY=/run/secrets/quasar/client.key
@@ -38,12 +83,21 @@ export PUBSUB_QUASAR_KEY_FILE=/run/secrets/quasar/log.key
 - Give each broker a client identity under the dedicated CA. Require mutual
   TLS 1.3 with HTTP/2, ML-KEM-1024, ML-DSA-65 leaves and ML-DSA-65/87 issuers.
   Check endpoint names against certificate SANs and enforce client identity
-  at hanzod. Secure NATS client and route listeners separately.
+  at each gateway. Secure NATS client and route listeners separately.
 - Mount the same protected **32 raw bytes** as the log key on every broker.
   Preserve the key with a separate, tested recovery path. Cold starts verify
   and replay full group history. Budget storage, I/O and recovery time for
   cumulative writes and orphaned staged chunks. Local snapshots do not
   compact this history. Never prune chunks or rotate the key in place.
+
+Optional `PUBSUB_HA_ENABLED=true` exposes read-only probes on loopback
+port 8223. Use `PUBSUB_HA_PROBE_TLS=true` for a non-loopback probe address.
+`/primary` and `/replica` report the metadata role. `/healthz` reports the
+health of that group. The same status is available through authenticated
+`GET /v1/pubsub/quasar` and ZAP status. These responses never authorize
+writes. A failing probe cannot cause a separate election. The retired
+validator operations reject requests. Remove legacy validator and lease
+settings before startup.
 
 ## Restore and compare
 
@@ -83,7 +137,8 @@ empty accounts separately and exercise pending redelivery on a disposable copy.
 
 In staging, record the revision, inventory, comparison counts, acknowledged
 sequences, replica lag and recovery time. Exercise broker loss, stale-writer
-rejection, loss and restoration of hanzod quorum, and full cold restart.
+rejection, loss and restoration of hanzod quorum **in isolation**, and full cold restart.
+Never take down the live control-plane quorum as a test.
 Require one writer per group, no successful writes without quorum and no
 missing acknowledged records. Recheck durable progress and holes against
 the expected post-test state. Fixture tests alone cannot qualify hanzod.

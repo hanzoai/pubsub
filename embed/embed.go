@@ -13,14 +13,9 @@
 // Unlike package main, Open owns NO process lifecycle: it installs no signal
 // handler (server.Options.NoSigs) and never calls os.Exit.
 //
-// Coordination model. A single embedded node runs JetStream over its local file
-// store — there is NO ZooKeeper, raft, or etcd in the path (raft engages only
-// for a multi-route JetStream cluster, which this does not form). The optional
-// Quasar PQ consensus (Lux) + zapdb control plane that package main can enable
-// is intentionally NOT part of this surface: it is unused in the production
-// deployment and its adapter (internal/consensus) is pinned to the legacy
-// luxfi/consensus v1.22 API, incompatible with the v1.25.x a host like cloud
-// resolves. Embedding it is a follow-up gated on that adapter migration.
+// Open runs one standalone broker with a local JetStream file store. The
+// clustered broker uses the external hanzod Quasar quorum for replicated
+// groups. This embedded API does not create a clustered deployment.
 package embed
 
 import (

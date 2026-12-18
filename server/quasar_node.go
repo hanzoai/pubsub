@@ -26,7 +26,7 @@ import (
 const (
 	quasarPulse     = 400 * time.Millisecond
 	quasarExpiry    = 2400 * time.Millisecond
-	quasarTick      = 50 * time.Millisecond
+	quasarTick      = 200 * time.Millisecond
 	quasarMaxQueued = 32 << 20
 	quasarMarker    = "quasar-v1"
 )
@@ -61,43 +61,42 @@ func (s *Server) checkConsensusStore(dir string) error {
 }
 
 type quasarProgress struct {
-	Session       string
-	Beat, Applied uint64
+	Peer    string
+	Applied uint64
 }
 type quasarSeen struct {
 	quasarProgress
 	observed time.Time
 }
 type quasarNode struct {
-	s                                        *Server
-	id, group, account, system, session, dir string
-	created                                  time.Time
-	log                                      quasarLog
-	ctx                                      context.Context
-	cancel                                   context.CancelFunc
-	quit, done                               chan struct{}
-	lead                                     chan bool
-	apply                                    *ipQueue[*CommittedEntry]
-	wake                                     chan struct{}
-	sub                                      *subscription
-	mu                                       sync.Mutex
-	h                                        quasarHead
-	lastContact, leaderSince, yieldUntil     time.Time
-	active, observer, paused, deleted        bool
-	yield                                    bool
-	preferred                                string
-	writeErr                                 error
-	delivered, applied                       uint64
-	tip                                      string
-	peers                                    map[string]quasarSeen
-	pending                                  []*Entry
-	boundaries                               []int // number of entries per atomic proposal
-	queued                                   int
-	recovering                               bool
+	s                                               *Server
+	id, group, account, system, session, dir        string
+	created                                         time.Time
+	log                                             quasarLog
+	ctx                                             context.Context
+	cancel                                          context.CancelFunc
+	quit, done                                      chan struct{}
+	lead                                            chan bool
+	apply                                           *ipQueue[*CommittedEntry]
+	wake                                            chan struct{}
+	sub, progressSub                                *subscription
+	mu                                              sync.Mutex
+	h                                               quasarHead
+	lastContact, leaderSince, yieldUntil, ownerSeen time.Time
+	active, observer, paused, deleted               bool
+	yield                                           bool
+	preferred                                       string
+	writeErr                                        error
+	delivered, applied                              uint64
+	tip                                             string
+	peers                                           map[string]quasarSeen
+	pending                                         []*Entry
+	boundaries                                      []int // number of entries per atomic proposal
+	queued                                          int
+	recovering                                      bool
 	// The following values belong exclusively to run().
 	lastRaw                 []byte
 	changed, pulse, renewed time.Time
-	pulseID                 uint64
 }
 
 func quasarMemberIDs(local string, names []string) ([]string, error) {
@@ -154,7 +153,7 @@ func (s *Server) startQuasarNode(account string, cfg *RaftConfig, assignment []s
 			return nil, err
 		}
 	}
-	log.kv, err = factory()
+	log.kv, err = s.quasarStore.acquire(factory)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +237,7 @@ func (s *Server) startQuasarNode(account string, cfg *RaftConfig, assignment []s
 		return nil, ErrNoSysAccount
 	}
 	n := &quasarNode{s: s, id: id, group: cfg.Name, account: account, system: sys.Name, dir: cfg.Store,
-		session: hex.EncodeToString(nonce[:]), created: time.Now(), log: log, h: h, recovering: true,
+		lastRaw: raw, changed: time.Now(), session: hex.EncodeToString(nonce[:]), created: time.Now(), log: log, h: h, recovering: true,
 		quit: make(chan struct{}), done: make(chan struct{}), lead: make(chan bool, 32), wake: make(chan struct{}, 1),
 		peers: make(map[string]quasarSeen), apply: newIPQueue[*CommittedEntry](s, "QUASAR "+cfg.Name+" committed")}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
@@ -261,26 +260,17 @@ func (n *quasarNode) run() {
 	defer n.apply.unregister()
 	defer func() {
 		n.mu.Lock()
-		sub := n.sub
-		n.sub = nil
+		sub, progress := n.sub, n.progressSub
+		n.sub, n.progressSub = nil, nil
 		n.mu.Unlock()
-		if sub != nil {
-			n.s.sysUnsubscribe(sub)
-		}
+		n.s.sysUnsubscribe(sub)
+		n.s.sysUnsubscribe(progress)
 	}()
 	t := time.NewTicker(quasarTick)
 	defer t.Stop()
 	for {
-		if err := n.tick(); err != nil {
-			n.mu.Lock()
-			first := n.writeErr == nil
-			n.writeErr = err
-			n.lastContact = time.Time{}
-			n.setActive(false)
-			n.mu.Unlock()
-			if first && n.ctx.Err() == nil {
-				n.s.Warnf("Quasar %s fenced: %v", n.group, err)
-			}
+		if err := n.tick(); err != nil && n.ctx.Err() == nil && !errors.Is(err, errQuasarFence) {
+			n.s.RateLimitWarnf("Quasar %s fenced: %v", n.group, err)
 		}
 		select {
 		case <-n.quit:
@@ -320,67 +310,35 @@ func (n *quasarNode) setActive(on bool) {
 	}
 }
 
-func (n *quasarNode) announce() error {
+// Broker progress is monitoring data only. Send it on the authenticated
+// system account, keeping it out of the Quasar commit path and log.
+func (n *quasarNode) announce() {
 	if time.Since(n.pulse) < quasarPulse {
-		return nil
+		return
 	}
 	n.mu.Lock()
-	me := quasarProgress{Session: n.session, Beat: n.pulseID + 1, Applied: n.applied}
-	members := n.h.Members
+	me := quasarProgress{Peer: n.id, Applied: n.applied}
 	n.mu.Unlock()
-	for _, peer := range members {
-		key := n.log.prefix + "/progress/" + peer
-		raw, err := n.log.kv.Get(n.ctx, key)
-		if err != nil {
-			return err
-		}
-		var p quasarProgress
-		if peer == n.id {
-			body, _ := json.Marshal(me)
-			ok, err := n.log.kv.CAS(n.ctx, key, raw, body)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return errQuasarFence
-			}
-			p = me
-		} else if raw == nil {
-			continue
-		} else if err = json.Unmarshal(raw, &p); err != nil {
-			return err
-		}
-		n.mu.Lock()
-		last, exists := n.peers[peer]
-		if p != last.quasarProgress {
-			// An old remote record is no proof that the peer is alive.
-			if exists || peer == n.id {
-				last.observed = time.Now()
-			}
-			last.quasarProgress = p
-			n.peers[peer] = last
-		}
-		n.mu.Unlock()
-	}
-	n.pulseID++
+	data, _ := json.Marshal(me)
+	n.s.sendInternalMsgLocked(n.progressSubject(), "", nil, data)
 	n.pulse = time.Now()
-	return nil
-}
-
-func (n *quasarNode) hasPeers() bool {
-	live := 0
-	for _, p := range n.peers {
-		if time.Since(p.observed) < quasarExpiry {
-			live++
-		}
-	}
-	return live >= quasarGroupThreshold(len(n.h.Members))
 }
 
 func (n *quasarNode) tick() error {
-	if err := n.announce(); err != nil {
-		return err
+	err := n.step()
+	if err != nil {
+		n.mu.Lock()
+		n.writeErr = err
+		n.lastContact = time.Time{}
+		n.setActive(false)
+		n.mu.Unlock()
+	} else {
+		n.announce()
 	}
+	return err
+}
+
+func (n *quasarNode) step() error {
 	key := n.log.prefix + "/head"
 	raw, err := n.log.kv.Get(n.ctx, key)
 	if err != nil {
@@ -400,6 +358,9 @@ func (n *quasarNode) tick() error {
 		return errors.New("quasar: inconsistent committed head")
 	}
 	if !bytes.Equal(raw, n.lastRaw) {
+		if len(n.lastRaw) > 0 || h.Epoch > n.h.Epoch {
+			n.ownerSeen = time.Now()
+		}
 		n.lastRaw = raw
 		n.changed = time.Now()
 	}
@@ -409,7 +370,7 @@ func (n *quasarNode) tick() error {
 	n.h = h
 	n.lastContact = time.Now()
 	n.writeErr = nil
-	if !mine || lost || !n.hasPeers() || n.paused || n.observer || n.yield {
+	if !mine || lost || n.paused || n.observer || n.yield {
 		n.setActive(false)
 	}
 	if lost && mine {
@@ -427,7 +388,7 @@ func (n *quasarNode) tick() error {
 		n.mu.Unlock()
 		return n.ctx.Err()
 	}
-	can := n.hasPeers() && !n.paused && !n.observer && !n.yield && time.Now().After(n.yieldUntil)
+	can := !n.paused && !n.observer && !n.yield && time.Now().After(n.yieldUntil)
 	ready := n.delivered == h.Index && n.applied == h.Index && !n.recovering
 	next := h
 	var batch []*Entry
@@ -467,7 +428,7 @@ func (n *quasarNode) tick() error {
 		if err != nil {
 			return err
 		}
-		// A slow stage may outlast the peer heartbeats, a stepdown or
+		// A slow stage may outlast a stepdown or
 		// our local contact deadline. Leave the staged chunks unreachable.
 		if !n.Leader() {
 			return errQuasarFence
@@ -490,7 +451,7 @@ func (n *quasarNode) tick() error {
 	if len(batch) > 0 {
 		n.deliver(next.Index, next.Tip, batch)
 	}
-	if next.Session == n.session && !n.active && !n.yield && !n.observer && !n.paused && n.applied == next.Index && n.ctx.Err() == nil && n.hasPeers() {
+	if next.Owner == n.id && next.Session == n.session && !n.active && !n.yield && !n.observer && !n.paused && n.applied == next.Index && n.ctx.Err() == nil {
 		n.setActive(true)
 	}
 	n.mu.Unlock()

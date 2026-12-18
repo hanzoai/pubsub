@@ -26,10 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"hanzo.ai/ha"
-	"hanzo.ai/pubsub/internal/consensus"
 	"hanzo.ai/pubsub/internal/mgmt"
 	"hanzo.ai/pubsub/internal/store"
 	"hanzo.ai/pubsub/quasarha"
@@ -96,18 +93,18 @@ Management Options:
     PUBSUB_ZAP_PORT                  ZAP control plane port (default: 9222, env)
     PUBSUB_HTTP_PORT                 HTTP management API port (default: 9280, env)
 
-Quasar PQ Consensus (env):
-    PUBSUB_QUASAR_ENABLED            Enable Quasar PQ consensus (default: false)
-    PUBSUB_QUASAR_THRESHOLD           Signature threshold (default: 1)
-    PUBSUB_QUASAR_VALIDATORS          Comma-separated validator IDs
-
-Quasar HA & Pure-PQ TLS (env):
-    PUBSUB_PQ_TLS                    Harden TLS configs to PQ TLS 1.3 (MLKEM1024)
-    PUBSUB_PQ_TLS_STRICT             Enforce 100% pure PQ (MLKEM1024 + ML-DSA only, default: true)
-    PUBSUB_HA_ENABLED                Enable unified Quasar HA supervisor (default: false)
-    PUBSUB_HA_ENDPOINTS              Comma-separated kine/Quasar endpoints
-    PUBSUB_HA_LEASE_KEY              HA leader lease key (default: /hanzo/ha/pubsub/leader)
-    PUBSUB_HA_PROBE_ADDR             HTTP probe address (/primary, /replica, /healthz; default: :8223)
+Quasar HA (required for clustered JetStream):
+    PUBSUB_QUASAR_MEMBERS            Fixed broker server names, comma-separated
+    PUBSUB_QUASAR_KEY_FILE           Shared 32-byte log encryption key file
+    PUBSUB_HA_ENDPOINTS              Scoped gateways on one hanzod Quasar quorum
+    PUBSUB_HA_STORE_TLS_CERT         Broker client certificate
+    PUBSUB_HA_STORE_TLS_KEY          Broker client private key
+    PUBSUB_HA_STORE_TLS_CA           Gateway trust roots
+    PUBSUB_PQ_TLS                    Harden client and route TLS
+    PUBSUB_PQ_TLS_STRICT             Require ML-KEM-1024 and ML-DSA
+    PUBSUB_HA_ENABLED                Expose read-only Quasar HA probes
+    PUBSUB_HA_PROBE_ADDR             /primary /replica /healthz (default 127.0.0.1:8223)
+    PUBSUB_HA_PROBE_TLS              Require mutual TLS on the probe listener
 
 Store (env):
     PUBSUB_STORE_DIR                  zapdb data directory (default: <store_dir>/zapdb)
@@ -157,7 +154,7 @@ func main() {
 			hardenServerPQTLS(opts, false)
 		}
 	}
-	if err := opts.ValidateQuasarConfig(native); err != nil {
+	if err := validateCoordination(opts, native); err != nil {
 		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
 	}
 	if opts.CheckConfig {
@@ -199,40 +196,6 @@ func main() {
 		mgmtCfg.ZAPSecret = nil
 	}
 
-	// Optional management operation signatures. JetStream commits use the
-	// native Quasar store independently of this management listener.
-	if os.Getenv("PUBSUB_QUASAR_ENABLED") == "true" || os.Getenv("PUBSUB_QUASAR_ENABLED") == "1" {
-		threshold := envIntDefault("PUBSUB_QUASAR_THRESHOLD", 1)
-		var validators []string
-		if v := os.Getenv("PUBSUB_QUASAR_VALIDATORS"); v != "" {
-			for _, id := range strings.Split(v, ",") {
-				if id = strings.TrimSpace(id); id != "" {
-					validators = append(validators, id)
-				}
-			}
-		}
-		var zapPeers []string
-		if v := os.Getenv("PUBSUB_QUASAR_PEERS"); v != "" {
-			for _, addr := range strings.Split(v, ",") {
-				if addr = strings.TrimSpace(addr); addr != "" {
-					zapPeers = append(zapPeers, addr)
-				}
-			}
-		}
-		mgmtCfg.Quasar = &consensus.Config{
-			Threshold:    threshold,
-			ValidatorIDs: validators,
-			ValidatorID:  os.Getenv("PUBSUB_QUASAR_VALIDATOR_ID"),
-			ZAPPort:      envIntDefault("PUBSUB_QUASAR_ZAP_PORT", 9223),
-			ZAPPeers:     zapPeers,
-			ZAPDiscover:  os.Getenv("PUBSUB_QUASAR_DISCOVER") == "true",
-		}
-		logger.Info("quasar PQ consensus enabled",
-			"threshold", threshold,
-			"validators", len(validators),
-			"peers", len(zapPeers))
-	}
-
 	// zapdb store (opt-in via env)
 	if os.Getenv("PUBSUB_STORE_ENABLED") == "true" || os.Getenv("PUBSUB_STORE_ENABLED") == "1" {
 		dir := os.Getenv("PUBSUB_STORE_DIR")
@@ -254,12 +217,14 @@ func main() {
 		defer ms.Stop()
 	}
 
-	// Unified Quasar HA supervisor (opt-in via PUBSUB_HA_ENABLED=true)
+	// Probes observe the existing metadata owner and cannot elect a primary.
 	if envBool("PUBSUB_HA_ENABLED", false) {
-		stopHA := startQuasarHA(s, opts, logger)
-		if stopHA != nil {
-			defer stopHA()
+		stop, err := startQuasarHA(s, opts, logger)
+		if err != nil {
+			s.Shutdown()
+			server.PrintAndDie(fmt.Sprintf("%s: HA probes: %s", exe, err))
 		}
+		defer stop()
 	}
 
 	s.WaitForShutdown()
@@ -350,101 +315,51 @@ func hardenServerPQTLS(opts *server.Options, strict bool) {
 	}
 }
 
-func startQuasarHA(s *server.Server, opts *server.Options, logger *slog.Logger) func() {
-	var endpoints []string
-	for _, ep := range strings.Split(os.Getenv("PUBSUB_HA_ENDPOINTS"), ",") {
-		if ep = strings.TrimSpace(ep); ep != "" {
-			endpoints = append(endpoints, ep)
+func validateCoordination(opts *server.Options, native bool) error {
+	for _, key := range []string{"PUBSUB_HA_LEASE_KEY", "PUBSUB_HA_PEERS", "PUBSUB_QUASAR_VALIDATOR_ID", "PUBSUB_QUASAR_VALIDATORS", "PUBSUB_QUASAR_THRESHOLD", "PUBSUB_QUASAR_PEERS", "PUBSUB_QUASAR_ZAP_PORT", "PUBSUB_QUASAR_DISCOVER"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return fmt.Errorf("%s is retired, configure the existing Quasar HA endpoints instead", key)
 		}
 	}
-	if len(endpoints) == 0 {
-		logger.Error("PUBSUB_HA_ENABLED=true requires PUBSUB_HA_ENDPOINTS")
-		return nil
-	}
-	strictPQ := envBool("PUBSUB_PQ_TLS_STRICT", true)
-	var storeTLS *tls.Config
-	if cert, key, ca := os.Getenv("PUBSUB_HA_STORE_TLS_CERT"), os.Getenv("PUBSUB_HA_STORE_TLS_KEY"), os.Getenv("PUBSUB_HA_STORE_TLS_CA"); cert != "" || key != "" || ca != "" {
-		var err error
-		storeTLS, err = quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
-			CertFile:     cert,
-			KeyFile:      key,
-			CAFile:       ca,
-			StrictPurePQ: strictPQ,
-		})
-		if err != nil {
-			logger.Error("failed to load Quasar HA store PQ TLS config", "error", err)
-			return nil
+	if envBool("PUBSUB_HA_ENABLED", false) {
+		if envBool("PUBSUB_HA_PROBE_TLS", false) && opts.TLSConfig == nil {
+			return fmt.Errorf("HA probe TLS requires broker TLS credentials")
 		}
-	}
-
-	nodeID := strings.TrimSpace(os.Getenv("PUBSUB_HA_NODE_ID"))
-	if nodeID == "" {
-		nodeID = opts.ServerName
-	}
-	if nodeID == "" {
-		nodeID, _ = os.Hostname()
-	}
-	nodeAddr := strings.TrimSpace(os.Getenv("PUBSUB_HA_NODE_ADDR"))
-	if nodeAddr == "" {
-		nodeAddr = s.ClientURL()
-	}
-
-	sup, err := quasarha.NewSupervisor(quasarha.SupervisorConfig{
-		Endpoints:      endpoints,
-		StoreTLS:       storeTLS,
-		RequireStorePQ: envBool("PUBSUB_HA_STORE_REQUIRE_PQ", false),
-		StrictPurePQ:   strictPQ,
-		LeaseKey:       strings.TrimSpace(os.Getenv("PUBSUB_HA_LEASE_KEY")),
-		Self:           ha.Member{ID: nodeID, Addr: nodeAddr},
-		Peers:          quasarha.ParsePeers(os.Getenv("PUBSUB_HA_PEERS")),
-		ProbeHealth: func(_ context.Context, m ha.Member) bool {
-			if m.ID == nodeID {
-				return s.ReadyForConnections(50 * time.Millisecond)
+		addr := strings.TrimSpace(os.Getenv("PUBSUB_HA_PROBE_ADDR"))
+		if addr != "" && !envBool("PUBSUB_HA_PROBE_TLS", false) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || !net.ParseIP(host).IsLoopback() {
+				return fmt.Errorf("HA probes on a non-loopback address require mutual TLS")
 			}
-			return true
-		},
-		Logger: logger,
-		OnPromote: func(l ha.Lease) {
-			logger.Info("pubsub promoted to Quasar HA primary", "key", l.Key, "node", l.Owner.ID, "epoch", uint64(l.Round))
-		},
-		OnDemote: func(reason string) {
-			logger.Warn("pubsub demoted from Quasar HA primary (fail-closed)", "reason", reason)
-		},
-	})
-	if err != nil {
-		logger.Error("failed to initialize Quasar HA supervisor", "error", err)
-		return nil
+		}
+		native = true
 	}
+	return opts.ValidateQuasarConfig(native || envBool("PUBSUB_QUASAR_ENABLED", false))
+}
 
-	haCtx, haCancel := context.WithCancel(context.Background())
-	go sup.Run(haCtx)
-
+func startQuasarHA(s *server.Server, opts *server.Options, logger *slog.Logger) (func(), error) {
 	probeAddr := strings.TrimSpace(os.Getenv("PUBSUB_HA_PROBE_ADDR"))
 	if probeAddr == "" {
-		probeAddr = ":8223"
+		probeAddr = "127.0.0.1:8223"
 	}
 	ln, err := net.Listen("tcp", probeAddr)
 	if err != nil {
-		logger.Error("failed to bind Quasar HA probe listener", "addr", probeAddr, "error", err)
-		haCancel()
-		sup.Close()
-		return nil
+		return nil, err
 	}
 	var probeTLS *tls.Config
-	if envBool("PUBSUB_HA_PROBE_TLS", false) && opts.TLSConfig != nil {
+	if envBool("PUBSUB_HA_PROBE_TLS", false) {
 		probeTLS = opts.TLSConfig
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	sup := quasarha.NewSupervisor(s.QuasarHAStatus)
 	go func() {
-		if err := sup.ServeProbes(haCtx, ln, probeTLS); err != nil {
+		defer ln.Close()
+		if err := sup.ServeProbes(ctx, ln, probeTLS); err != nil {
 			logger.Error("Quasar HA probe server error", "error", err)
 		}
 	}()
-	logger.Info("Quasar HA supervisor started", "node", nodeID, "probe_addr", ln.Addr(), "strict_pq", strictPQ)
-
-	return func() {
-		haCancel()
-		sup.Close()
-	}
+	logger.Info("Quasar HA probes observing JetStream", "probe_addr", ln.Addr())
+	return cancel, nil
 }
 
 // An explicitly configured fleet suite must never be silently ignored.
@@ -475,19 +390,4 @@ func envBool(key string, def bool) bool {
 	default:
 		return def
 	}
-}
-
-func envIntDefault(key string, def int) int {
-	v := os.Getenv(key)
-	if v == "" {
-		return def
-	}
-	n := 0
-	for _, c := range v {
-		if c < '0' || c > '9' {
-			return def
-		}
-		n = n*10 + int(c-'0')
-	}
-	return n
 }

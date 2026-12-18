@@ -7744,7 +7744,7 @@ func (cc *jetStreamCluster) selectPeerGroup(r int, cluster string, cfg *StreamCo
 	}
 
 	// If we could not select enough peers, fail.
-	quorum := r/2 + 1
+	quorum := cc.minOnlineForPlacement(r)
 	missingQuorum := onlinePeers+len(existing) < quorum
 	if missingNodes := len(nodes) < (r - len(existing)); missingNodes || missingQuorum {
 		if len(peers) == 0 {
@@ -9137,7 +9137,7 @@ func (cc *jetStreamCluster) createGroupForConsumer(cfg *ConsumerConfig, sa *stre
 			}
 		}
 	}
-	if quorum := replicas/2 + 1; quorum > len(active) {
+	if quorum := cc.minOnlineForPlacement(replicas); quorum > len(active) {
 		// Not enough active to satisfy the request.
 		return nil
 	}

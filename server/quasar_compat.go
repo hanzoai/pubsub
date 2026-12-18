@@ -464,11 +464,6 @@ const noLeader = _EMPTY_
 // build has no Raft subscriptions, so mixed deployments cannot leak it.
 const raftAllSubj = "$NRG.>"
 
-// quasarGroupThreshold is the number of live JetStream replicas a broker
-// requires before it serves this group. The underlying store independently
-// enforces its own quorum on every linearizable transaction.
-func quasarGroupThreshold(members int) int { return members/2 + 1 }
-
 // JetStream uses this to decide when to report a replica as offline.
 const lostQuorumIntervalDefault = 10 * time.Second
 

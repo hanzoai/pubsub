@@ -5,7 +5,6 @@ package quasarha
 
 import (
 	"bytes"
-	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -23,11 +22,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"hanzo.ai/ha"
-	"hanzo.ai/ha/lease"
 )
 
 type testPKI struct {
@@ -568,18 +565,12 @@ func TestPQProxyEndToEndAndFailClosed(t *testing.T) {
 		}
 	}()
 
-	mem := lease.NewMemoryStore("mem-1")
-	sup, err := NewSupervisor(SupervisorConfig{
-		Store: mem,
-		Self:  ha.Member{ID: "pubsub-1", Addr: "127.0.0.1:4222"},
+	var primary atomic.Bool
+	primary.Store(true)
+	sup := NewSupervisor(func() Status {
+		active := primary.Load()
+		return Status{Enabled: true, Primary: active, Healthy: active, Leader: "pubsub-1", Epoch: 1, Backend: "quasar"}
 	})
-	if err != nil {
-		t.Fatalf("NewSupervisor: %v", err)
-	}
-	defer sup.Close()
-	if _, err := sup.Step(context.Background()); err != nil {
-		t.Fatalf("initial Step: %v", err)
-	}
 	if !sup.IsPrimary() {
 		t.Fatalf("expected supervisor to be primary")
 	}
@@ -641,8 +632,8 @@ func TestPQProxyEndToEndAndFailClosed(t *testing.T) {
 		t.Fatalf("expected X25519 client to be rejected by Pure-PQ proxy")
 	}
 
-	// 3. When supervisor demotes (quorum loss), proxy fails closed on new connections.
-	sup.Demote("quorum lost")
+	// 3. When the broker loses quorum, proxy fails closed on new connections.
+	primary.Store(false)
 	proxy.DrainActiveConns()
 	c2, err := tls.Dial("tcp", proxy.Addr().String(), cliCfg)
 	if err == nil {

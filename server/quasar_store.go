@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -99,7 +100,7 @@ func quasarStoreConfig() (clientv3.Config, error) {
 	return cfg, nil
 }
 
-func newQuasarStore() (quasarKV, error) {
+func newQuasarStore() (QuasarKV, error) {
 	cfg, err := quasarStoreConfig()
 	if err != nil {
 		return nil, err
@@ -187,4 +188,53 @@ func (s *quasarStore) CAS(ctx context.Context, key string, old, next []byte) (bo
 		return false, errors.New("quasar: invalid transaction acknowledgement")
 	}
 	return true, nil
+}
+
+// Every group uses the same transport and quorum. Closing a consumer must
+// never disconnect the stream or the metadata controller.
+type quasarStorePool struct {
+	mu    sync.Mutex
+	store QuasarKV
+	refs  int
+}
+
+type quasarStoreRef struct {
+	QuasarKV
+	pool *quasarStorePool
+	once sync.Once
+	err  error
+}
+
+func (p *quasarStorePool) acquire(open func() (QuasarKV, error)) (QuasarKV, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.refs == 0 {
+		store, err := open()
+		if err != nil {
+			return nil, err
+		}
+		if store == nil {
+			return nil, errors.New("quasar: no store supplied")
+		}
+		p.store = store
+	}
+	p.refs++
+	return &quasarStoreRef{QuasarKV: p.store, pool: p}, nil
+}
+
+func (r *quasarStoreRef) Close() error {
+	r.once.Do(func() {
+		p := r.pool
+		p.mu.Lock()
+		p.refs--
+		last := p.refs == 0
+		if last {
+			p.store = nil
+		}
+		p.mu.Unlock()
+		if last {
+			r.err = r.QuasarKV.Close()
+		}
+	})
+	return r.err
 }

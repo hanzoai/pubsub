@@ -21,7 +21,6 @@ type QuasarKV interface {
 	CAS(context.Context, string, []byte, []byte) (bool, error)
 	Close() error
 }
-type quasarKV = QuasarKV
 
 // A group has exactly one mutable head. All state transitions (including a
 // change of writer) serialize on this key. A heartbeat is a new version, never

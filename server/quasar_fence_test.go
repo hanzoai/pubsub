@@ -112,28 +112,54 @@ func TestQuasarFenceStagedWriter(t *testing.T) {
 	}
 }
 
-func TestQuasarFenceNoQuorum(t *testing.T) {
+func TestQuasarSoleQuorum(t *testing.T) {
 	n, kv := newQuasarFenceNode(t)
-	if err := n.Propose([]byte("in-flight")); err != nil {
-		t.Fatal(err)
+	clear(n.peers)
+	if !n.Quorum() || !n.Leader() {
+		t.Fatal("broker heartbeats must not veto a healthy Quasar head")
 	}
-	// Only our local heartbeat is still fresh.
-	n.peers["b"], n.peers["c"] = quasarSeen{}, quasarSeen{}
-	if n.Quorum() || n.Leader() || !errors.Is(n.Propose([]byte("late")), errNotLeader) {
-		t.Fatal("minority still authorized to propose")
+	require_NoError(t, n.Propose([]byte("committed")))
+	require_NoError(t, n.tick())
+	if n.h.Index != 1 || len(n.apply.pop()) != 1 {
+		t.Fatal("surviving broker must commit through Quasar")
 	}
-	if err := n.tick(); err != nil {
-		t.Fatal(err)
+	n.Applied(1)
+	// Even a full set of fresh broker reports cannot authorize a failed
+	// external write. Inject loss after staging, at the head CAS itself.
+	n.observeProgress([]byte(`{"Peer":"b","Applied":1}`))
+	n.observeProgress([]byte(`{"Peer":"c","Applied":1}`))
+	require_NoError(t, n.Propose([]byte("blocked")))
+	head := bytes.Clone(kv.chunks[kv.headKey])
+	errQuorum := errors.New("hanzod quorum unavailable")
+	kv.onCommit = func() { kv.logTestKV.failure = errQuorum }
+	if !errors.Is(n.tick(), errQuorum) || n.Quorum() || n.Leader() || !errors.Is(n.Propose([]byte("late")), errNotLeader) {
+		t.Fatal("broker continued serving without a successful Quasar commit")
 	}
-	var h quasarHead
-	if err := json.Unmarshal(kv.chunks[kv.headKey], &h); err != nil {
-		t.Fatal(err)
-	}
-	if h.Owner != "" || h.Session != "" || h.Index != 0 || h.Tip != "" || len(n.pending) != 0 || n.queued != 0 || n.apply.len() != 0 {
-		t.Fatal("minority committed or retained pending work rather than relinquishing ownership")
+	if !bytes.Equal(kv.chunks[kv.headKey], head) || len(n.pending) != 0 || n.apply.len() != 0 {
+		t.Fatal("uncommitted work reached the group")
 	}
 }
 
+func TestQuasarHAUsesMetadataHead(t *testing.T) {
+	n, kv := newQuasarFenceNode(t)
+	n.s.registerRaftNode(defaultMetaGroupName, n)
+	defer n.s.unregisterRaftNode(defaultMetaGroupName)
+	if st := n.s.QuasarHAStatus(); !st.Primary || !st.Healthy || !st.Enabled || st.Leader != "a" || st.Epoch != 1 || st.Backend != quasarBackend {
+		t.Fatalf("unexpected metadata status: %+v", st)
+	}
+	h := n.h
+	h.Owner, h.Session, h.Epoch = "b", "second", 2
+	kv.chunks[kv.headKey], _ = json.Marshal(h)
+	require_NoError(t, n.tick())
+	if st := n.s.QuasarHAStatus(); st.Primary || !st.Healthy || st.Leader != "b" || st.Epoch != 2 {
+		t.Fatalf("probe retained stale primary: %+v", st)
+	}
+	n.ownerSeen = time.Now().Add(-2 * quasarExpiry)
+	n.observeProgress([]byte(`{"Peer":"b","Applied":0}`))
+	if st := n.s.QuasarHAStatus(); st.Primary || st.Healthy || st.Leader != "" {
+		t.Fatalf("telemetry masqueraded as a Quasar renewal: %+v", st)
+	}
+}
 func TestQuasarFenceExpiredSession(t *testing.T) {
 	n, _ := newQuasarFenceNode(t)
 	n.lastContact = time.Now().Add(-2 * quasarExpiry)
@@ -270,4 +296,39 @@ func TestQuasarRefusesLegacyAndMissingHead(t *testing.T) {
 	if s.checkConsensusStore(dir) == nil {
 		t.Fatal("accepted mixed store")
 	}
+}
+
+type quasarCountStore struct {
+	logTestKV
+	closed int
+}
+
+func (s *quasarCountStore) Close() error { s.closed++; return nil }
+
+func TestQuasarGroupTransportLifetime(t *testing.T) {
+	var pool quasarStorePool
+	var stores []*quasarCountStore
+	open := func() (QuasarKV, error) { s := new(quasarCountStore); stores = append(stores, s); return s, nil }
+	meta, err := pool.acquire(open)
+	require_NoError(t, err)
+	stream, err := pool.acquire(open)
+	require_NoError(t, err)
+	consumer, err := pool.acquire(open)
+	require_NoError(t, err)
+	require_NoError(t, consumer.Close())
+	require_NoError(t, consumer.Close())
+	require_NoError(t, meta.Close())
+	if len(stores) != 1 || stores[0].closed != 0 {
+		t.Fatal("groups used different stores or closed a live connection")
+	}
+	require_NoError(t, stream.Close())
+	if stores[0].closed != 1 {
+		t.Fatal("transport was not closed exactly once")
+	}
+	restarted, err := pool.acquire(open)
+	require_NoError(t, err)
+	if len(stores) != 2 {
+		t.Fatal("reused closed transport on restart")
+	}
+	require_NoError(t, restarted.Close())
 }

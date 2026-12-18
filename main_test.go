@@ -121,3 +121,20 @@ func TestNativeFleetMode(t *testing.T) {
 		t.Fatal("ignored unrecognized suite")
 	}
 }
+
+func TestOneCoordinationPlane(t *testing.T) {
+	opts := &server.Options{}
+	for _, key := range []string{"PUBSUB_QUASAR_MEMBERS", "PUBSUB_HA_LEASE_KEY", "PUBSUB_HA_PEERS", "PUBSUB_QUASAR_VALIDATOR_ID", "PUBSUB_QUASAR_VALIDATORS", "PUBSUB_QUASAR_THRESHOLD", "PUBSUB_QUASAR_PEERS", "PUBSUB_QUASAR_ZAP_PORT", "PUBSUB_QUASAR_DISCOVER", "PUBSUB_HA_ENABLED", "PUBSUB_QUASAR_ENABLED"} {
+		t.Setenv(key, "")
+	}
+	if err := validateCoordination(opts, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"PUBSUB_HA_LEASE_KEY", "PUBSUB_HA_PEERS", "PUBSUB_QUASAR_VALIDATORS", "PUBSUB_QUASAR_ZAP_PORT", "PUBSUB_HA_ENABLED", "PUBSUB_QUASAR_ENABLED"} {
+		t.Setenv(key, "1")
+		if validateCoordination(opts, false) == nil {
+			t.Fatalf("standalone accepted %s", key)
+		}
+		t.Setenv(key, "")
+	}
+}

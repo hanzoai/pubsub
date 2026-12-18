@@ -25,8 +25,13 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+
+	"hanzo.ai/pubsub/internal/quasargateway"
 )
 
 // Emulate only the Range and two transaction forms supported by hanzod's
@@ -94,9 +99,19 @@ func (f *quasarKineFixture) Txn(_ context.Context, r *pb.TxnRequest) (*pb.TxnRes
 	}}, nil
 }
 
+func quasarKineConfig(t *testing.T, requireClient bool) (clientv3.Config, *quasarKineFixture) {
+	t.Helper()
+	return quasarKineConfigForTest(t, requireClient, false)
+}
+
+func quasarScopedKineConfig(t *testing.T, requireClient bool) (clientv3.Config, *quasarKineFixture) {
+	t.Helper()
+	return quasarKineConfigForTest(t, requireClient, true)
+}
+
 // Exercise the production client, resolver, PQ credentials and wire codec
 // entirely in memory, using a disposable CA and distinct server/client keys.
-func quasarKineConfig(t *testing.T, requireClient bool) (clientv3.Config, *quasarKineFixture) {
+func quasarKineConfigForTest(t *testing.T, requireClient, scoped bool) (clientv3.Config, *quasarKineFixture) {
 	t.Helper()
 	dir := t.TempDir()
 	write := func(name, kind string, data []byte) {
@@ -153,13 +168,68 @@ func quasarKineConfig(t *testing.T, requireClient bool) (clientv3.Config, *quasa
 	listener := bufconn.Listen(1 << 20)
 	s := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
 	fixture := &quasarKineFixture{current: make(map[string]*mvccpb.KeyValue)}
-	pb.RegisterKVServer(s, fixture)
+	var service pb.KVServer = fixture
+	if scoped {
+		// The second bufconn models the host-local hop to hanzod. Only the
+		// scoped gateway is registered on the broker-facing PQ TLS listener.
+		local := bufconn.Listen(1 << 20)
+		kine := grpc.NewServer()
+		pb.RegisterKVServer(kine, fixture)
+		go kine.Serve(local)
+		t.Cleanup(kine.Stop)
+		conn, err := grpc.DialContext(t.Context(), "passthrough:///kine.test",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return local.DialContext(ctx)
+			}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		service = quasargateway.New(pb.NewKVClient(conn))
+	}
+	pb.RegisterKVServer(s, service)
 	go s.Serve(listener)
 	t.Cleanup(s.Stop)
 	cfg.DialOptions = append(cfg.DialOptions, grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 		return listener.DialContext(ctx)
 	}))
 	return cfg, fixture
+}
+
+func TestQuasarStoreScopedKineWire(t *testing.T) {
+	cfg, fixture := quasarScopedKineConfig(t, true)
+	cli, err := clientv3.New(cfg)
+	require_NoError(t, err)
+	store := &quasarStore{client: cli}
+	defer store.Close()
+	ctx := t.Context()
+	const unrelated = "/hanzo/ha/pg/writer"
+	if _, err := store.Get(ctx, unrelated); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unrelated read: %v", err)
+	}
+	if ok, err := store.CAS(ctx, unrelated, nil, []byte("denied")); ok || status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unrelated create: %t, %v", ok, err)
+	}
+	key := "/hanzo/data.pubsub/v1/" + quasarDigest([]byte("scoped")) + "/head"
+	if value, err := store.Get(ctx, key); err != nil || value != nil {
+		t.Fatalf("unexpected initial head: %q, %v", value, err)
+	}
+	var old []byte
+	for _, next := range [][]byte{[]byte("first"), []byte("second")} {
+		if ok, err := store.CAS(ctx, key, old, next); !ok || err != nil {
+			t.Fatalf("scoped CAS: %t, %v", ok, err)
+		}
+		if value, err := store.Get(ctx, key); err != nil || !bytes.Equal(value, next) {
+			t.Fatalf("unexpected committed head: %q, %v", value, err)
+		}
+		old = next
+	}
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	if fixture.revision != 2 || len(fixture.current) != 1 || fixture.current[key] == nil {
+		t.Fatal("unexpected mutation on underlying Kine store")
+	}
 }
 
 func TestQuasarStoreKineWire(t *testing.T) {

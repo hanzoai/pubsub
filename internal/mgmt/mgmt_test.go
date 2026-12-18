@@ -17,8 +17,10 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +31,11 @@ import (
 )
 
 func startTestServer(t *testing.T) (*server.Server, *Server) {
+	t.Helper()
+	return startTestServerWithToken(t, "")
+}
+
+func startTestServerWithToken(t *testing.T, token string) (*server.Server, *Server) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -60,6 +67,7 @@ func startTestServer(t *testing.T) (*server.Server, *Server) {
 
 	mgmt := New(Config{
 		NATSServer: ns,
+		HTTPToken:  token,
 		ZAPPort:    0, // envInt will see "0" env
 		HTTPPort:   0, // envInt will see "0" env
 	})
@@ -262,6 +270,46 @@ func TestQuasarStatusDisabled(t *testing.T) {
 
 	if body["enabled"] != false {
 		t.Errorf("expected quasar disabled, got %v", body["enabled"])
+	}
+}
+
+func TestQuasarHTTPReadOnly(t *testing.T) {
+	const token = "test-control-plane"
+	ns, ms := startTestServerWithToken(t, token)
+	request := func(method, path string, authorized bool, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "/v1/pubsub/"+path, nil)
+		if authorized {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		ms.httpServer.Handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d, want %d", method, path, w.Code, want)
+		}
+		return w
+	}
+	request(http.MethodGet, "quasar", false, http.StatusUnauthorized)
+	request(http.MethodPost, "quasar", true, http.StatusMethodNotAllowed)
+	w := request(http.MethodGet, "quasar", true, http.StatusOK)
+	var got server.QuasarHAStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got != ns.QuasarHAStatus() {
+		t.Fatalf("status mismatch: %s, %v", w.Body, err)
+	}
+	w = request(http.MethodGet, "health", false, http.StatusOK)
+	if strings.Contains(w.Body.String(), "quasar") {
+		t.Fatal("unauthenticated health disclosed Quasar status")
+	}
+	for _, action := range []struct{ method, path string }{
+		{http.MethodPost, "quasar/submit"},
+		{http.MethodGet, "quasar/verify"},
+		{http.MethodPost, "quasar/rotate"},
+	} {
+		request(action.method, action.path, false, http.StatusUnauthorized)
+		w = request(action.method, action.path, true, http.StatusGone)
+		if strings.TrimSpace(w.Body.String()) != retiredValidatorOp {
+			t.Fatalf("%s: %s", action.path, w.Body)
+		}
 	}
 }
 
@@ -486,6 +534,7 @@ accounts {
 		NATSServer: ns,
 		ServerOpts: opts,
 		ZAPPort:    zapPort,
+		ZAPSecret:  []byte("test-zap-secret"),
 		HTTPPort:   0,
 	})
 	ms.httpPort = 0
@@ -580,9 +629,39 @@ accounts {
 		t.Fatalf("unexpected ZAP health response: status=%d msg=%q", hResp.Root().Uint8(FieldStatus), hResp.Root().Text(FieldMessage))
 	}
 
+	// Even when a broker has no Quasar group, management authentication
+	// must precede both the status lookup and every retired validator opcode.
+	for _, op := range []uint16{OpQuasarStatus, OpQuasarSubmit, OpQuasarVerify, OpQuasarRotate} {
+		for _, authorized := range []bool{false, true} {
+			b := zap.NewBuilder(256)
+			obj := b.StartObject(FieldAuthSecret + 8)
+			want := "unauthorized"
+			if authorized {
+				obj.SetBytes(FieldAuthSecret, ms.zapSecret)
+				want = retiredValidatorOp
+				if op == OpQuasarStatus {
+					want = "quasar not enabled"
+				}
+			}
+			obj.FinishAsRoot()
+			req, err := zap.Parse(b.FinishWithFlags(op << 8))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := cliNode.Call(ctx, peerID, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if root := reply.Root(); root.Uint8(FieldStatus) != 1 || root.Text(FieldMessage) != want {
+				t.Fatalf("op %#x: got %q, want %q", op, root.Text(FieldMessage), want)
+			}
+		}
+	}
+
 	// OpCreateStream (proves authenticated in-process JetStream client works on multi-account server)
 	cb := zap.NewBuilder(256)
-	cObj := cb.StartObject(RequestSize)
+	cObj := cb.StartObject(FieldAuthSecret + 8)
+	cObj.SetBytes(FieldAuthSecret, ms.zapSecret)
 	cObj.SetText(FieldName, "MGMT_TEST")
 	cObj.SetText(FieldSubjects, "mgmt.test.>")
 	cObj.FinishAsRoot()
