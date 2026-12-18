@@ -1978,11 +1978,9 @@ func (s *Server) addLeafNodeConnection(c *client, srvName, clusterName string, c
 	opts := s.getOpts()
 	sysAcc := s.SystemAccount()
 	js := s.getJetStream()
-	var meta *raft
+	var meta RaftNode
 	if js != nil {
-		if mg := js.getMetaGroup(); mg != nil {
-			meta = mg.(*raft)
-		}
+		meta = js.getMetaGroup()
 	}
 	blockMappingOutgoing := false
 	// Deny (non domain) JetStream API traffic unless system account is shared

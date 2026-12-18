@@ -25,4 +25,9 @@ test:
       set -e
       go build ./...
       go vet ./...
+      go test -tags quasar -count=1 -run '^TestQuasar' ./server
+      # The reference implementation must never link into a broker.
+      sources=$(go list -f '{{range .GoFiles}}{{println .}}{{end}}' ./server)
+      echo "$sources" | grep -qx quasar_node.go
+      if echo "$sources" | grep -Eq '^(legacy_)?raft\.go$'; then exit 1; fi
       go test -count=1 ./conf/... ./internal/... ./logger/... ./embed/... ./quasarha/... ./cmd/...

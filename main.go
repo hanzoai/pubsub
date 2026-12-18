@@ -157,6 +157,9 @@ func main() {
 			hardenServerPQTLS(opts, false)
 		}
 	}
+	if err := opts.ValidateQuasarConfig(native); err != nil {
+		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
+	}
 	if opts.CheckConfig {
 		fmt.Fprintf(os.Stderr, "%s: configuration file %s is valid (%s)\n", exe, opts.ConfigFile, opts.ConfigDigest())
 		os.Exit(0)
@@ -196,7 +199,8 @@ func main() {
 		mgmtCfg.ZAPSecret = nil
 	}
 
-	// Quasar PQ consensus (opt-in via env)
+	// Optional management operation signatures. JetStream commits use the
+	// native Quasar store independently of this management listener.
 	if os.Getenv("PUBSUB_QUASAR_ENABLED") == "true" || os.Getenv("PUBSUB_QUASAR_ENABLED") == "1" {
 		threshold := envIntDefault("PUBSUB_QUASAR_THRESHOLD", 1)
 		var validators []string

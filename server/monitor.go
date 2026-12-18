@@ -4167,7 +4167,7 @@ type RaftzGroupPeer struct {
 type RaftzStatus map[string]map[string]RaftzGroup
 
 func (s *Server) HandleRaftz(w http.ResponseWriter, r *http.Request) {
-	if s.raftNodes == nil {
+	if s.numRaftNodes() == 0 {
 		w.WriteHeader(404)
 		w.Write([]byte("No Raft nodes registered"))
 		return
@@ -4199,90 +4199,72 @@ func (s *Server) Raftz(opts *RaftzOptions) *RaftzStatus {
 		}
 	}
 
+	// Filter by the account that owns the asset, never by the account
+	// used for replication traffic (which may be the system account).
 	groups := map[string]RaftNode{}
-	infos := RaftzStatus{} // account -> group ID
-
 	s.rnMu.RLock()
 	if gfilter != _EMPTY_ {
-		if rg, ok := s.raftNodes[gfilter]; ok && rg != nil {
-			if n, ok := rg.(*raft); ok {
-				if n.accName == afilter {
-					groups[gfilter] = rg
-				}
-			}
+		if n := s.raftNodes[gfilter]; n != nil && n.assetAccountName() == afilter {
+			groups[gfilter] = n
 		}
 	} else {
-		for name, rg := range s.raftNodes {
-			if rg == nil {
-				continue
-			}
-			if n, ok := rg.(*raft); ok {
-				if n.accName != afilter {
-					continue
-				}
-				groups[name] = rg
+		for name, n := range s.raftNodes {
+			if n != nil && n.assetAccountName() == afilter {
+				groups[name] = n
 			}
 		}
 	}
 	s.rnMu.RUnlock()
 
-	for name, rg := range groups {
-		n, ok := rg.(*raft)
-		if n == nil || !ok {
+	infos := RaftzStatus{}
+	if len(groups) > 0 {
+		infos[afilter] = make(map[string]RaftzGroup, len(groups))
+	}
+	for name, n := range groups {
+		infos[afilter][name] = n.raftzGroup(s)
+	}
+	return &infos
+}
+
+// Project Quasar progress onto the existing group monitoring API. The
+// quorum field describes broker liveness, not the backing store's voters.
+func (n *quasarNode) raftzGroup(s *Server) RaftzGroup {
+	index, commit, applied := n.Progress()
+	size := n.ClusterSize()
+	info := RaftzGroup{
+		ID:            n.ID(),
+		State:         n.State().String(),
+		Size:          size,
+		QuorumNeeded:  quasarGroupThreshold(size),
+		Observer:      n.IsObserver(),
+		Committed:     commit,
+		Applied:       applied,
+		Leader:        n.GroupLeader(),
+		LeaderSince:   n.LeaderSince(),
+		EverHadLeader: n.HadPreviousLeader(),
+		Term:          n.Term(),
+		PIndex:        index,
+		SystemAcc:     n.IsSystemAccount(),
+		TrafficAcc:    n.GetTrafficAccountName(),
+		IPQApplyLen:   n.ApplyQ().len(),
+		WALError:      n.GetWriteErr(),
+		Peers:         map[string]RaftzGroupPeer{},
+	}
+	n.mu.Lock()
+	info.Paused = n.paused
+	info.CatchingUp = n.recovering || n.delivered < n.h.Index
+	info.IPQPropLen = len(n.pending)
+	for _, id := range n.h.Members {
+		if id == info.ID {
 			continue
 		}
-		if _, ok := infos[n.accName]; !ok {
-			infos[n.accName] = map[string]RaftzGroup{}
+		seen := n.peers[id]
+		peer := RaftzGroupPeer{Name: s.serverNameForNode(id), Known: true, LastReplicatedIndex: seen.Applied}
+		if !seen.observed.IsZero() {
+			peer.LastSeen = time.Since(seen.observed).String()
 		}
-		// Only take the lock once, using the public RaftNode functions would
-		// cause us to take and release the locks over and over again.
-		n.RLock()
-		info := RaftzGroup{
-			ID:            n.id,
-			State:         RaftState(n.state.Load()).String(),
-			Size:          n.csz,
-			QuorumNeeded:  n.qn,
-			Observer:      n.observer,
-			Paused:        n.paused,
-			Overrun:       n.quorumPaused || n.isLeaderOverrun(),
-			OverrunCount:  n.overrunCount,
-			Committed:     n.commit,
-			Applied:       n.applied,
-			CatchingUp:    n.catchup != nil,
-			Leader:        n.leader,
-			LeaderSince:   n.leaderSince.Load(),
-			EverHadLeader: n.pleader.Load(),
-			Term:          n.term,
-			Vote:          n.vote,
-			PTerm:         n.pterm,
-			PIndex:        n.pindex,
-			SystemAcc:     n.IsSystemAccount(),
-			TrafficAcc:    n.acc.GetName(),
-			IPQPropLen:    n.prop.len(),
-			IPQEntryLen:   n.entry.len(),
-			IPQRespLen:    n.resp.len(),
-			IPQApplyLen:   n.apply.len(),
-			WALError:      n.werr,
-			Peers:         map[string]RaftzGroupPeer{},
-		}
-		n.wal.FastState(&info.WAL)
-		for id, p := range n.peers {
-			if id == n.id {
-				continue
-			}
-			peer := RaftzGroupPeer{
-				Name:                s.serverNameForNode(id),
-				Known:               p.kp,
-				LastReplicatedIndex: p.li,
-			}
-			if !p.ts.IsZero() {
-				peer.LastSeen = time.Since(p.ts).String()
-			}
-			info.Peers[id] = peer
-		}
-		n.RUnlock()
-		infos[n.accName][name] = info
+		info.Peers[id] = peer
 	}
-
-	return &infos
+	n.mu.Unlock()
+	return info
 }

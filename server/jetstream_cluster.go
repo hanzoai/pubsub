@@ -1000,89 +1000,20 @@ func (js *jetStream) setupMetaGroup() error {
 	s := js.srv
 	s.Noticef("Creating JetStream metadata controller")
 
-	// Setup our WAL for the metagroup.
+	// Bind the metadata group before opening streams or consumers.
 	sysAcc := s.SystemAccount()
 	if sysAcc == nil {
 		return ErrNoSysAccount
 	}
 	storeDir := filepath.Join(js.config.StoreDir, sysAcc.Name, defaultStoreDirName, defaultMetaGroupName)
-
-	js.srv.optsMu.RLock()
-	syncAlways := js.srv.opts.SyncAlways
-	syncInterval := js.srv.opts.SyncInterval
-	js.srv.optsMu.RUnlock()
-	fs, err := newFileStoreWithCreated(
-		FileStoreConfig{StoreDir: storeDir, BlockSize: defaultMetaFSBlkSize, AsyncFlush: false, SyncAlways: syncAlways, SyncInterval: syncInterval, srv: s},
-		StreamConfig{Name: defaultMetaGroupName, Storage: FileStorage},
-		time.Now().UTC(),
-		s.jsKeyGen(s.getOpts().JetStreamKey, defaultMetaGroupName),
-		s.jsKeyGen(s.getOpts().JetStreamOldKey, defaultMetaGroupName),
-	)
-	if err != nil {
-		s.Errorf("Error creating filestore: %v", err)
+	if err := s.checkConsensusStore(storeDir); err != nil {
 		return err
 	}
 
-	cfg := &RaftConfig{Name: defaultMetaGroupName, Store: storeDir, Log: fs, Recovering: true}
-
-	// If we are soliciting leafnode connections and we are sharing a system account and do not disable it with a hint,
-	// we want to move to observer mode so that we extend the solicited cluster or supercluster but do not form our own.
-	cfg.Observer = s.canExtendOtherDomain() && s.getOpts().JetStreamExtHint != jsNoExtend
-
-	var bootstrap bool
-	if ps, err := readPeerState(storeDir); err != nil {
-		s.Noticef("JetStream cluster bootstrapping")
-		bootstrap = true
-		peers := s.ActivePeers()
-		s.Debugf("JetStream cluster initial peers: %+v", peers)
-		if err := s.bootstrapRaftNode(cfg, peers, false); err != nil {
-			return err
-		}
-		if cfg.Observer {
-			s.Noticef("Turning JetStream metadata controller Observer Mode on")
-			s.Noticef("In cases where the JetStream domain is not intended to be extended through a SYS account leaf node connection")
-			s.Noticef("and waiting for leader election until first contact is not acceptable,")
-			s.Noticef(`manually disable Observer Mode by setting the JetStream Option "extension_hint: %s"`, jsNoExtend)
-		}
-	} else {
-		s.Noticef("JetStream cluster recovering state")
-		// correlate the value of observer with observations from a previous run.
-		if cfg.Observer {
-			switch ps.domainExt {
-			case extExtended:
-				s.Noticef("Keeping JetStream metadata controller Observer Mode on - due to previous contact")
-			case extNotExtended:
-				s.Noticef("Turning JetStream metadata controller Observer Mode off - due to previous contact")
-				cfg.Observer = false
-			case extUndetermined:
-				s.Noticef("Turning JetStream metadata controller Observer Mode on - no previous contact")
-				s.Noticef("In cases where the JetStream domain is not intended to be extended through a SYS account leaf node connection")
-				s.Noticef("and waiting for leader election until first contact is not acceptable,")
-				s.Noticef(`manually disable Observer Mode by setting the JetStream Option "extension_hint: %s"`, jsNoExtend)
-			}
-		} else {
-			// To track possible configuration changes, responsible for an altered value of cfg.Observer,
-			// set extension state to undetermined.
-			ps.domainExt = extUndetermined
-			if err := writePeerState(storeDir, ps); err != nil {
-				return err
-			}
-		}
-	}
-
-	// Start up our meta node.
-	n, err := s.startRaftNode(sysAcc.GetName(), cfg, pprofLabels{
-		"type":    "metaleader",
-		"account": sysAcc.Name,
-	})
+	cfg := &RaftConfig{Name: defaultMetaGroupName, Store: storeDir, Recovering: true, Observer: s.canExtendOtherDomain() && s.getOpts().JetStreamExtHint != jsNoExtend}
+	n, err := s.startConsensusNode(sysAcc.GetName(), cfg, nil, FileStorage, nil)
 	if err != nil {
-		s.Warnf("Could not start metadata controller: %v", err)
 		return err
-	}
-
-	// If we are bootstrapped with no state, start campaign early.
-	if bootstrap {
-		n.Campaign()
 	}
 
 	c := s.createInternalJetStreamClient()
@@ -1952,7 +1883,7 @@ func (js *jetStream) checkClusterSize() {
 	}
 	// We will check that we have a correct cluster set size by checking for any non-js servers
 	// which can happen in mixed mode.
-	ps := n.(*raft).currentPeerState()
+	ps := n.currentPeerState()
 	if len(ps.knownPeers) >= ps.clusterSize {
 		return
 	}
@@ -2532,6 +2463,9 @@ func (js *jetStream) removePeerFromStreamLocked(sa *streamAssignment, peer strin
 	if cc == nil || cc.meta == nil {
 		return false
 	}
+	if _, fixed := cc.meta.(*quasarNode); fixed {
+		return false
+	}
 	replaced := cc.remapStreamAssignment(csa, peer)
 	accName := sa.Client.serviceAccount()
 	if !replaced {
@@ -2785,7 +2719,7 @@ func (js *jetStream) createRaftGroup(accName string, rg *raftGroup, recovering b
 	// js.mu protects the lookup/registration of raft groups so that two parallel
 	// calls for the same identifier can't end up creating duplicate instances.
 	// It is released around blocking work (waiting for a previous instance to
-	// shut down, and the disk I/O inside startRaftNode); concurrent callers for
+	// shut down, and the I/O inside startConsensusNode); concurrent callers for
 	// the same rg.Name are gated through cc.creatingRaftGroups instead.
 	js.mu.Lock()
 	defer js.mu.Unlock()
@@ -2839,6 +2773,9 @@ retry:
 			samePeers = slices.Equal(groupPeerIDs, nodePeerIDs)
 		}
 		if !samePeers {
+			if _, fixed := node.(*quasarNode); fixed {
+				return nil, errQuasarMembership
+			}
 			// At this point we have no way of knowing:
 			// 1. Whether the group has lost enough nodes to cause a quorum
 			//    loss, in which case a proposal may fail, therefore we will
@@ -2882,7 +2819,7 @@ retry:
 
 	// Register an in-flight sentinel so concurrent callers for the same group
 	// will wait for us. Then drop js.mu around all the blocking work below
-	// (file store creation, peer state read, snapshot replay, fsyncs) so we
+	// (store connection, group registration and recovery) so we
 	// don't serialize every stream/consumer assignment behind one disk fsync.
 	if cc.creatingRaftGroups == nil {
 		cc.creatingRaftGroups = make(map[string]chan struct{})
@@ -2897,42 +2834,11 @@ retry:
 	js.mu.Unlock()
 
 	n, err := func() (RaftNode, error) {
-		var store StreamStore
-		if storage == FileStorage {
-			opts := s.getOpts()
-			fs, err := newFileStoreWithCreated(
-				FileStoreConfig{StoreDir: storeDir, BlockSize: defaultMediumBlockSize, AsyncFlush: false, SyncAlways: opts.SyncAlways, SyncInterval: opts.SyncInterval, srv: s},
-				StreamConfig{Name: rgName, Storage: FileStorage, Metadata: labels},
-				time.Now().UTC(),
-				s.jsKeyGen(opts.JetStreamKey, rgName),
-				s.jsKeyGen(opts.JetStreamOldKey, rgName),
-			)
-			if err != nil {
-				s.Errorf("Error creating filestore WAL: %v", err)
-				return nil, err
-			}
-			store = fs
-		} else {
-			ms, err := newMemStore(&StreamConfig{Name: rgName, Storage: MemoryStorage})
-			if err != nil {
-				s.Errorf("Error creating memstore WAL: %v", err)
-				return nil, err
-			}
-			store = ms
-		}
-
-		cfg := &RaftConfig{Name: rgName, Store: storeDir, Log: store, Track: true, Recovering: recovering, ScaleUp: rgScaleUp}
-
-		if _, err := readPeerState(storeDir); err != nil {
-			s.bootstrapRaftNode(cfg, rgPeers, true)
-		}
-
-		n, err := s.startRaftNode(accName, cfg, labels)
-		if err != nil || n == nil {
-			s.Debugf("Error creating raft group: %v", err)
+		if err := s.checkConsensusStore(storeDir); err != nil {
 			return nil, err
 		}
-		return n, nil
+		cfg := &RaftConfig{Name: rgName, Store: storeDir, Track: true, Recovering: recovering, ScaleUp: rgScaleUp}
+		return s.startConsensusNode(accName, cfg, rgPeers, storage, labels)
 	}()
 
 	js.mu.Lock()
@@ -8236,6 +8142,11 @@ func (s *Server) jsClusteredStreamUpdateRequest(ci *ClientInfo, acc *Account, su
 
 	// Check for replica changes.
 	isReplicaChange := newCfg.Replicas != osa.Config.Replicas
+	if _, fixed := meta.(*quasarNode); fixed && (isReplicaChange || isMoveRequest) {
+		resp.Error = NewJSStreamInvalidConfigError(errQuasarMembership)
+		s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+		return
+	}
 
 	// We stage consumer updates and do them after the stream update.
 	var consumers []*consumerAssignment
@@ -9532,6 +9443,11 @@ func (s *Server) jsClusteredConsumerRequest(ci *ClientInfo, acc *Account, subjec
 
 		rBefore := nca.Config.replicas(sa.Config)
 		rAfter := cfg.replicas(sa.Config)
+		if _, fixed := cc.meta.(*quasarNode); fixed && rBefore != rAfter {
+			resp.Error = NewJSConsumerCreateError(errQuasarMembership)
+			s.sendAPIErrResponse(ci, acc, subject, reply, string(rmsg), s.jsonResponse(&resp))
+			return
+		}
 
 		var curLeader string
 		if rBefore != rAfter {

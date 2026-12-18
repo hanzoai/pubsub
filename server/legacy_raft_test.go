@@ -11,6 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !quasar
+
 package server
 
 import (
@@ -35,119 +37,6 @@ import (
 
 	"github.com/hanzos3/highwayhash"
 )
-
-type RaftNode interface {
-	Propose(entry []byte) error
-	ProposeMulti(entries []*Entry) error
-	ForwardProposal(entry []byte) error
-	InstallSnapshot(snap []byte, force bool) error
-	CreateSnapshotCheckpoint(force bool) (RaftNodeCheckpoint, error)
-	SendSnapshot(snap []byte) error
-	NeedSnapshot() bool
-	Applied(index uint64) (entries uint64, bytes uint64)
-	Processed(index uint64, applied uint64) (entries uint64, bytes uint64)
-	State() RaftState
-	Size() (entries, bytes uint64)
-	Progress() (index, commit, applied uint64)
-	Leader() bool
-	LeaderSince() *time.Time
-	Quorum() bool
-	Current() bool
-	Healthy() bool
-	Term() uint64
-	Leaderless() bool
-	GroupLeader() string
-	HadPreviousLeader() bool
-	StepDown(preferred ...string) error
-	SetObserver(isObserver bool)
-	IsObserver() bool
-	Campaign() error
-	CampaignImmediately() error
-	ID() string
-	Group() string
-	Peers() []*Peer
-	ProposeKnownPeers(knownPeers []string)
-	UpdateKnownPeers(knownPeers []string)
-	ProposeAddPeer(peer string) error
-	ProposeRemovePeer(peer string) error
-	MembershipChangeInProgress() bool
-	AdjustClusterSize(csz int) error
-	AdjustBootClusterSize(csz int) error
-	ClusterSize() int
-	ApplyQ() *ipQueue[*CommittedEntry]
-	PauseApply() error
-	ResumeApply()
-	DrainAndReplaySnapshot() bool
-	LeadChangeC() <-chan bool
-	QuitC() <-chan struct{}
-	Created() time.Time
-	Stop()
-	WaitForStop()
-	Delete()
-	IsDeleted() bool
-	Reset()
-	RecreateInternalSubs() error
-	IsSystemAccount() bool
-	GetTrafficAccountName() string
-	GetWriteErr() error
-}
-
-// RaftNodeCheckpoint is used as an alternative to a direct InstallSnapshot.
-// A checkpoint is created from CreateSnapshotCheckpoint and allows installing snapshots asynchronously,
-// as well as loading the last snapshot or entries between the last snapshot and the one we're about to create.
-// Abort can be called to cancel the snapshot installation at any time, or InstallSnapshot to install it.
-type RaftNodeCheckpoint interface {
-	LoadLastSnapshot() (snap []byte, err error)
-	AppendEntriesSeq() iter.Seq2[*appendEntry, error]
-	Abort()
-	InstallSnapshot(data []byte) (uint64, error)
-}
-
-type WAL interface {
-	Type() StorageType
-	StoreMsg(subj string, hdr, msg []byte, ttl int64) (uint64, int64, error)
-	LoadMsg(index uint64, sm *StoreMsg) (*StoreMsg, error)
-	RemoveMsg(index uint64) (bool, error)
-	Compact(index uint64) (uint64, error)
-	Purge() (uint64, error)
-	PurgeEx(subject string, seq, keep uint64) (uint64, error)
-	Truncate(seq uint64) error
-	State() StreamState
-	FastState(*StreamState)
-	Stop() error
-	Delete(inline bool) error
-}
-
-type Peer struct {
-	ID      string
-	Current bool
-	Last    time.Time
-	Lag     uint64
-}
-
-type RaftState uint8
-
-// Allowable states for a NATS Consensus Group.
-const (
-	Follower RaftState = iota
-	Leader
-	Candidate
-	Closed
-)
-
-func (state RaftState) String() string {
-	switch state {
-	case Follower:
-		return "FOLLOWER"
-	case Candidate:
-		return "CANDIDATE"
-	case Leader:
-		return "LEADER"
-	case Closed:
-		return "CLOSED"
-	}
-	return "UNKNOWN"
-}
 
 type raft struct {
 	sync.RWMutex
@@ -284,7 +173,6 @@ const (
 	minCampaignTimeoutDefault      = 100 * time.Millisecond
 	maxCampaignTimeoutDefault      = 8 * minCampaignTimeoutDefault
 	hbIntervalDefault              = 1 * time.Second
-	lostQuorumIntervalDefault      = hbIntervalDefault * 10 // 10 seconds
 	lostQuorumCheckIntervalDefault = hbIntervalDefault * 10 // 10 seconds
 	observerModeIntervalDefault    = 48 * time.Hour
 	peerRemoveTimeoutDefault       = 5 * time.Minute
@@ -296,117 +184,10 @@ var (
 	minCampaignTimeout   = minCampaignTimeoutDefault
 	maxCampaignTimeout   = maxCampaignTimeoutDefault
 	hbInterval           = hbIntervalDefault
-	lostQuorumInterval   = lostQuorumIntervalDefault
 	lostQuorumCheck      = lostQuorumCheckIntervalDefault
 	observerModeInterval = observerModeIntervalDefault
 	peerRemoveTimeout    = peerRemoveTimeoutDefault
 )
-
-type RaftConfig struct {
-	Name     string
-	Store    string
-	Log      WAL
-	Track    bool
-	Observer bool
-
-	// Recovering must be set for a Raft group that's recovering after a restart, or if it's
-	// first seen after a catchup from another server. If a server recovers with an empty log,
-	// we know to protect against data loss.
-	Recovering bool
-
-	// ScaleUp identifies the Raft peer set is being scaled up.
-	// We need to protect against losing state due to the new peers starting with an empty log.
-	// Therefore, these empty servers can't try to become leader until they at least have _some_ state.
-	ScaleUp bool
-}
-
-var (
-	errNotLeader         = errors.New("raft: not leader")
-	errAlreadyLeader     = errors.New("raft: already leader")
-	errNilCfg            = errors.New("raft: no config given")
-	errCorruptPeers      = errors.New("raft: corrupt peer state")
-	errEntryLoadFailed   = errors.New("raft: could not load entry from WAL")
-	errEntryStoreFailed  = errors.New("raft: could not store entry to WAL")
-	errNodeClosed        = errors.New("raft: node is closed")
-	errNodeRemoved       = errors.New("raft: peer was removed")
-	errBadSnapName       = errors.New("raft: snapshot name could not be parsed")
-	errNoSnapAvailable   = errors.New("raft: no snapshot available")
-	errSnapInProgress    = errors.New("raft: snapshot is already in progress")
-	errSnapAborted       = errors.New("raft: snapshot was aborted")
-	errCatchupsRunning   = errors.New("raft: snapshot can not be installed while catchups running")
-	errSnapshotCorrupt   = errors.New("raft: snapshot corrupt")
-	errTooManyPrefs      = errors.New("raft: stepdown requires at most one preferred new leader")
-	errNoPeerState       = errors.New("raft: no peerstate")
-	errAdjustBootCluster = errors.New("raft: can not adjust boot peer size on established group")
-	errLeaderLen         = fmt.Errorf("raft: leader should be exactly %d bytes", idLen)
-	errTooManyEntries    = errors.New("raft: append entry can contain a max of 64k entries")
-	errBadAppendEntry    = errors.New("raft: append entry corrupt")
-	errNoInternalClient  = errors.New("raft: no internal client")
-	errMembershipChange  = errors.New("raft: membership change in progress")
-	errRemoveLastNode    = errors.New("raft: cannot remove the last peer")
-	errPeerNotFound      = errors.New("raft: peer not found")
-)
-
-// This will bootstrap a raftNode by writing its config into the store directory.
-func (s *Server) bootstrapRaftNode(cfg *RaftConfig, knownPeers []string, allPeersKnown bool) error {
-	if cfg == nil {
-		return errNilCfg
-	}
-	// Check validity of peers if presented.
-	for _, p := range knownPeers {
-		if len(p) != idLen {
-			return fmt.Errorf("raft: illegal peer: %q", p)
-		}
-	}
-	expected := len(knownPeers)
-	// We need to adjust this is all peers are not known.
-	if !allPeersKnown {
-		s.Debugf("Determining expected peer size for JetStream meta group")
-		if expected < 2 {
-			expected = 2
-		}
-		opts := s.getOpts()
-		nrs := len(opts.Routes)
-
-		cn := s.ClusterName()
-		ngwps := 0
-		for _, gw := range opts.Gateway.Gateways {
-			// Ignore our own cluster if specified.
-			if gw.Name == cn {
-				continue
-			}
-			// Each configured gateway URL represents one remote endpoint, so
-			// count it as a single peer. We must not resolve the host and add
-			// one per returned address: a hostname on a dual-stack host (e.g.
-			// "localhost" -> 127.0.0.1 + ::1) would then count the same server
-			// multiple times, inflating the expected meta-group size above the
-			// real node count and preventing meta leader election.
-			ngwps += len(gw.URLs)
-		}
-
-		if expected < nrs+ngwps {
-			expected = nrs + ngwps
-			s.Debugf("Adjusting expected peer set size to %d with %d known", expected, len(knownPeers))
-		}
-	}
-
-	// Check the store directory. If we have a memory based WAL we need to make sure the directory is setup.
-	if stat, err := os.Stat(cfg.Store); os.IsNotExist(err) {
-		if err := os.MkdirAll(cfg.Store, defaultDirPerms); err != nil {
-			return fmt.Errorf("raft: could not create storage directory - %v", err)
-		}
-	} else if stat == nil || !stat.IsDir() {
-		return fmt.Errorf("raft: storage directory is not a directory")
-	}
-	tmpfile, err := os.CreateTemp(cfg.Store, "_test_")
-	if err != nil {
-		return fmt.Errorf("raft: storage directory is not writable")
-	}
-	tmpfile.Close()
-	os.Remove(tmpfile.Name())
-
-	return writePeerState(cfg.Store, &peerState{knownPeers, expected, extUndetermined})
-}
 
 // initRaftNode will initialize the raft node, to be used by startRaftNode or when testing to not run the Go routine.
 func (s *Server) initRaftNode(accName string, cfg *RaftConfig, labels pprofLabels) (*raft, error) {
@@ -755,153 +536,6 @@ func (n *raft) outOfResources() bool {
 		return false
 	}
 	return js.limitsExceeded(n.wtype)
-}
-
-// Maps node names back to server names.
-func (s *Server) serverNameForNode(node string) string {
-	if si, ok := s.nodeToInfo.Load(node); ok && si != nil {
-		return si.(nodeInfo).name
-	}
-	return _EMPTY_
-}
-
-// Maps node names back to cluster names.
-func (s *Server) clusterNameForNode(node string) string {
-	if si, ok := s.nodeToInfo.Load(node); ok && si != nil {
-		return si.(nodeInfo).cluster
-	}
-	return _EMPTY_
-}
-
-// Registers the Raft node with the server, as it will track all of the Raft
-// nodes.
-func (s *Server) registerRaftNode(group string, n RaftNode) {
-	s.rnMu.Lock()
-	defer s.rnMu.Unlock()
-	if s.raftNodes == nil {
-		s.raftNodes = make(map[string]RaftNode)
-	}
-	s.raftNodes[group] = n
-}
-
-// Unregisters the Raft node from the server, i.e. at shutdown.
-func (s *Server) unregisterRaftNode(group string) {
-	s.rnMu.Lock()
-	defer s.rnMu.Unlock()
-	if s.raftNodes != nil {
-		delete(s.raftNodes, group)
-	}
-}
-
-// Returns how many Raft nodes are running in this server instance.
-func (s *Server) numRaftNodes() int {
-	s.rnMu.RLock()
-	defer s.rnMu.RUnlock()
-	return len(s.raftNodes)
-}
-
-// Finds the Raft node for a given Raft group, if any. If there is no Raft node
-// running for this group then it can return nil.
-func (s *Server) lookupRaftNode(group string) RaftNode {
-	s.rnMu.RLock()
-	defer s.rnMu.RUnlock()
-	var n RaftNode
-	if s.raftNodes != nil {
-		n = s.raftNodes[group]
-	}
-	return n
-}
-
-// Reloads the debug state for all running Raft nodes. This is necessary when
-// the configuration has been reloaded and the debug log level has changed.
-func (s *Server) reloadDebugRaftNodes(debug bool) {
-	if s == nil {
-		return
-	}
-	s.rnMu.RLock()
-	for _, ni := range s.raftNodes {
-		n := ni.(*raft)
-		n.Lock()
-		n.dflag = debug
-		n.Unlock()
-	}
-	s.rnMu.RUnlock()
-}
-
-// Requests that all Raft nodes on this server step down and place them into
-// observer mode. This is called when the server is shutting down.
-func (s *Server) stepdownRaftNodes() {
-	if s == nil {
-		return
-	}
-	s.rnMu.RLock()
-	if len(s.raftNodes) == 0 {
-		s.rnMu.RUnlock()
-		return
-	}
-	s.Debugf("Stepping down all leader raft nodes")
-	nodes := make([]RaftNode, 0, len(s.raftNodes))
-	for _, n := range s.raftNodes {
-		nodes = append(nodes, n)
-	}
-	s.rnMu.RUnlock()
-
-	for _, node := range nodes {
-		node.StepDown()
-		node.SetObserver(true)
-	}
-}
-
-// Shuts down all Raft nodes on this server. This is called either when the
-// server is either entering lame duck mode, shutting down or when JetStream
-// has been disabled.
-func (s *Server) shutdownRaftNodes() {
-	if s == nil {
-		return
-	}
-	s.rnMu.RLock()
-	if len(s.raftNodes) == 0 {
-		s.rnMu.RUnlock()
-		return
-	}
-	nodes := make([]RaftNode, 0, len(s.raftNodes))
-	s.Debugf("Shutting down all raft nodes")
-	for _, n := range s.raftNodes {
-		nodes = append(nodes, n)
-	}
-	s.rnMu.RUnlock()
-
-	for _, node := range nodes {
-		node.Stop()
-	}
-}
-
-// Used in lameduck mode to move off the leaders.
-// We also put all nodes in observer mode so new leaders
-// can not be placed on this server.
-func (s *Server) transferRaftLeaders() bool {
-	if s == nil {
-		return false
-	}
-	s.rnMu.RLock()
-	if len(s.raftNodes) == 0 {
-		s.rnMu.RUnlock()
-		return false
-	}
-	nodes := make([]RaftNode, 0, len(s.raftNodes))
-	for _, n := range s.raftNodes {
-		nodes = append(nodes, n)
-	}
-	s.rnMu.RUnlock()
-
-	var didTransfer bool
-	for _, node := range nodes {
-		if err := node.StepDown(); err == nil {
-			didTransfer = true
-		}
-		node.SetObserver(true)
-	}
-	return didTransfer
 }
 
 // Formal API
@@ -2296,7 +1930,6 @@ func (n *raft) Reset() {
 }
 
 const (
-	raftAllSubj        = "$NRG.>"
 	raftVoteSubj       = "$NRG.V.%s"
 	raftAppendSubj     = "$NRG.AE.%s"
 	raftPropSubj       = "$NRG.P.%s"
@@ -2632,93 +2265,6 @@ func (n *raft) runAsFollower() {
 	}
 }
 
-// Pool for CommittedEntry re-use.
-var cePool = sync.Pool{
-	New: func() any {
-		return &CommittedEntry{}
-	},
-}
-
-// CommittedEntry is handed back to the user to apply a commit to their upper layer.
-type CommittedEntry struct {
-	Index   uint64
-	Entries []*Entry
-}
-
-// Create a new CommittedEntry. When the returned entry is no longer needed, it
-// should be returned to the pool by calling ReturnToPool.
-func newCommittedEntry(index uint64, entries []*Entry) *CommittedEntry {
-	ce := cePool.Get().(*CommittedEntry)
-	ce.Index, ce.Entries = index, entries
-	return ce
-}
-
-// ReturnToPool returns the CommittedEntry to the pool, after which point it is
-// no longer safe to reuse.
-func (ce *CommittedEntry) ReturnToPool() {
-	if ce == nil {
-		return
-	}
-	if len(ce.Entries) > 0 {
-		for _, e := range ce.Entries {
-			entryPool.Put(e)
-		}
-	}
-	ce.Index, ce.Entries = 0, nil
-	cePool.Put(ce)
-}
-
-// Pool for Entry re-use.
-var entryPool = sync.Pool{
-	New: func() any {
-		return &Entry{}
-	},
-}
-
-// Helper to create new entries. When the returned entry is no longer needed, it
-// should be returned to the entryPool pool.
-func newEntry(t EntryType, data []byte) *Entry {
-	entry := entryPool.Get().(*Entry)
-	entry.Type, entry.Data = t, data
-	return entry
-}
-
-// Pool for appendEntry re-use.
-var aePool = sync.Pool{
-	New: func() any {
-		return &appendEntry{}
-	},
-}
-
-// appendEntry is the main struct that is used to sync raft peers.
-type appendEntry struct {
-	leader  string   // The leader that this append entry came from.
-	term    uint64   // The term when this entry was stored.
-	commit  uint64   // The commit index of the leader when this append entry was sent.
-	pterm   uint64   // The previous term, for checking consistency.
-	pindex  uint64   // The previous commit index, for checking consistency.
-	entries []*Entry // Entries to process.
-	// Below fields are for internal use only:
-	lterm uint64        // The highest term for catchups only, as the leader understands it. (If lterm=0, use term instead)
-	reply string        // Reply subject to respond to once committed.
-	sub   *subscription // The subscription that the append entry came in on.
-	buf   []byte
-}
-
-// Create a new appendEntry.
-func newAppendEntry(leader string, term, commit, pterm, pindex uint64, entries []*Entry) *appendEntry {
-	ae := aePool.Get().(*appendEntry)
-	ae.leader, ae.term, ae.commit, ae.pterm, ae.pindex, ae.entries = leader, term, commit, pterm, pindex, entries
-	ae.lterm, ae.reply, ae.sub, ae.buf = 0, _EMPTY_, nil, nil
-	return ae
-}
-
-// Will return this append entry, and its interior entries to their respective pools.
-func (ae *appendEntry) returnToPool() {
-	ae.entries, ae.buf, ae.sub, ae.reply = nil, nil, nil, _EMPTY_
-	aePool.Put(ae)
-}
-
 // Pool for proposedEntry re-use.
 var pePool = sync.Pool{
 	New: func() any {
@@ -2737,56 +2283,6 @@ func newProposedEntry(entry *Entry, reply string) *proposedEntry {
 func (pe *proposedEntry) returnToPool() {
 	pe.Entry, pe.reply = nil, _EMPTY_
 	pePool.Put(pe)
-}
-
-type EntryType uint8
-
-const (
-	EntryNormal EntryType = iota
-	EntryOldSnapshot
-	EntryPeerState
-	EntryAddPeer
-	EntryRemovePeer
-	EntryLeaderTransfer
-	EntrySnapshot
-	// EntryCatchup signals an internal type used to signal a Raft-level catchup has started.
-	// After the catchup completes (or is canceled), a nil entry will be sent to signal this.
-	// This type of entry is purely internal and not transmitted between peers or stored in the log.
-	EntryCatchup
-)
-
-func (t EntryType) String() string {
-	switch t {
-	case EntryNormal:
-		return "Normal"
-	case EntryOldSnapshot:
-		return "OldSnapshot"
-	case EntryPeerState:
-		return "PeerState"
-	case EntryAddPeer:
-		return "AddPeer"
-	case EntryRemovePeer:
-		return "RemovePeer"
-	case EntryLeaderTransfer:
-		return "LeaderTransfer"
-	case EntrySnapshot:
-		return "Snapshot"
-	}
-	return fmt.Sprintf("Unknown [%d]", uint8(t))
-}
-
-type Entry struct {
-	Type EntryType
-	Data []byte
-}
-
-func (e *Entry) ChangesMembership() bool {
-	switch e.Type {
-	case EntryAddPeer, EntryRemovePeer:
-		return true
-	default:
-		return false
-	}
 }
 
 func (ae *appendEntry) String() string {
@@ -2889,8 +2385,6 @@ var arPool = sync.Pool{
 	},
 }
 
-// We want to make sure this does not change from system changing length of syshash.
-const idLen = 8
 const appendEntryResponseLen = 24 + 1
 
 // appendEntryResponse is our response to a received appendEntry.
@@ -4730,60 +4224,6 @@ func (n *raft) cachePendingEntry(ae *appendEntry) {
 	}
 }
 
-type extensionState uint16
-
-const (
-	extUndetermined = extensionState(iota)
-	extExtended
-	extNotExtended
-)
-
-type peerState struct {
-	knownPeers  []string
-	clusterSize int
-	domainExt   extensionState
-}
-
-func peerStateBufSize(ps *peerState) int {
-	return 4 + 4 + (idLen * len(ps.knownPeers)) + 2
-}
-
-func encodePeerState(ps *peerState) []byte {
-	var le = binary.LittleEndian
-	buf := make([]byte, peerStateBufSize(ps))
-	le.PutUint32(buf[0:], uint32(ps.clusterSize))
-	le.PutUint32(buf[4:], uint32(len(ps.knownPeers)))
-	wi := 8
-	for _, peer := range ps.knownPeers {
-		copy(buf[wi:], peer)
-		wi += idLen
-	}
-	le.PutUint16(buf[wi:], uint16(ps.domainExt))
-	return buf
-}
-
-func decodePeerState(buf []byte) (*peerState, error) {
-	if len(buf) < 8 {
-		return nil, errCorruptPeers
-	}
-	var le = binary.LittleEndian
-	ps := &peerState{clusterSize: int(le.Uint32(buf[0:]))}
-	expectedPeers := int(le.Uint32(buf[4:]))
-	buf = buf[8:]
-	ri := 0
-	for i, n := 0, expectedPeers; i < n && ri < len(buf); i++ {
-		ps.knownPeers = append(ps.knownPeers, string(buf[ri:ri+idLen]))
-		ri += idLen
-	}
-	if len(ps.knownPeers) != expectedPeers {
-		return nil, errCorruptPeers
-	}
-	if len(buf[ri:]) >= 2 {
-		ps.domainExt = extensionState(le.Uint16(buf[ri:]))
-	}
-	return ps, nil
-}
-
 // Lock should be held.
 func (n *raft) peerNames() []string {
 	var peers []string
@@ -4854,8 +4294,6 @@ func decodeVoteRequest(msg []byte, reply string) *voteRequest {
 	}
 }
 
-const peerStateFile = "peers.idx"
-
 // Lock should be held.
 func (n *raft) writePeerState(ps *peerState) {
 	pse := encodePeerState(ps)
@@ -4868,26 +4306,6 @@ func (n *raft) writePeerState(ps *peerState) {
 		n.setWriteErrLocked(err)
 		n.warn("Error writing peer state file for %q: %v", n.group, err)
 	}
-}
-
-// Writes out our peer state outside of a specific raft context.
-func writePeerState(sd string, ps *peerState) error {
-	psf := filepath.Join(sd, peerStateFile)
-	if _, err := os.Stat(psf); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return writeFileWithSync(psf, encodePeerState(ps), defaultFilePerms)
-}
-
-func readPeerState(sd string) (ps *peerState, err error) {
-	<-dios
-	buf, err := os.ReadFile(filepath.Join(sd, peerStateFile))
-	dios <- struct{}{}
-
-	if err != nil {
-		return nil, err
-	}
-	return decodePeerState(buf)
 }
 
 const termVoteFile = "tav.idx"
@@ -5235,10 +4653,7 @@ retry:
 	return leadChange
 }
 
-const (
-	noLeader = _EMPTY_
-	noVote   = _EMPTY_
-)
+const noVote = _EMPTY_
 
 func (n *raft) switchToFollower(leader string) {
 	n.Lock()
@@ -5322,4 +4737,307 @@ func (n *raft) switchToLeader() {
 	// would mean we're in a consistent state compared with the previous leader.
 	n.sendPeerState()
 	n.aflr = n.pindex
+}
+
+func (n *raft) assetAccountName() string { return n.accName }
+
+func (n *raft) setConsensusDebug(debug bool) {
+	n.Lock()
+	n.dflag = debug
+	n.Unlock()
+}
+
+// Keep Raft-specific diagnostics in the legacy build.
+func (n *raft) raftzGroup(s *Server) RaftzGroup {
+	// Only take the lock once, using the public RaftNode functions would
+	// cause us to take and release the locks over and over again.
+	n.RLock()
+	info := RaftzGroup{
+		ID:            n.id,
+		State:         RaftState(n.state.Load()).String(),
+		Size:          n.csz,
+		QuorumNeeded:  n.qn,
+		Observer:      n.observer,
+		Paused:        n.paused,
+		Overrun:       n.quorumPaused || n.isLeaderOverrun(),
+		OverrunCount:  n.overrunCount,
+		Committed:     n.commit,
+		Applied:       n.applied,
+		CatchingUp:    n.catchup != nil,
+		Leader:        n.leader,
+		LeaderSince:   n.leaderSince.Load(),
+		EverHadLeader: n.pleader.Load(),
+		Term:          n.term,
+		Vote:          n.vote,
+		PTerm:         n.pterm,
+		PIndex:        n.pindex,
+		SystemAcc:     n.IsSystemAccount(),
+		TrafficAcc:    n.acc.GetName(),
+		IPQPropLen:    n.prop.len(),
+		IPQEntryLen:   n.entry.len(),
+		IPQRespLen:    n.resp.len(),
+		IPQApplyLen:   n.apply.len(),
+		WALError:      n.werr,
+		Peers:         map[string]RaftzGroupPeer{},
+	}
+	n.wal.FastState(&info.WAL)
+	for id, p := range n.peers {
+		if id == n.id {
+			continue
+		}
+		peer := RaftzGroupPeer{
+			Name:                s.serverNameForNode(id),
+			Known:               p.kp,
+			LastReplicatedIndex: p.li,
+		}
+		if !p.ts.IsZero() {
+			peer.LastSeen = time.Since(p.ts).String()
+		}
+		info.Peers[id] = peer
+	}
+	n.RUnlock()
+	return info
+}
+
+// The historical implementation is retained only as a test oracle for
+// upstream protocol tests. No release build can link or activate it.
+func init() { referenceGroupForTest = startReferenceGroup }
+func startReferenceGroup(s *Server, accName string, cfg *RaftConfig, rgPeers []string, storage StorageType, labels pprofLabels) (ConsensusNode, error) {
+	storeDir, rgName := cfg.Store, cfg.Name
+	if rgName == defaultMetaGroupName {
+		s.optsMu.RLock()
+		syncAlways := s.opts.SyncAlways
+		syncInterval := s.opts.SyncInterval
+		s.optsMu.RUnlock()
+		fs, err := newFileStoreWithCreated(
+			FileStoreConfig{StoreDir: storeDir, BlockSize: defaultMetaFSBlkSize, AsyncFlush: false, SyncAlways: syncAlways, SyncInterval: syncInterval, srv: s},
+			StreamConfig{Name: defaultMetaGroupName, Storage: FileStorage},
+			time.Now().UTC(),
+			s.jsKeyGen(s.getOpts().JetStreamKey, defaultMetaGroupName),
+			s.jsKeyGen(s.getOpts().JetStreamOldKey, defaultMetaGroupName),
+		)
+		if err != nil {
+			s.Errorf("Error creating filestore: %v", err)
+			return nil, err
+		}
+
+		cfg.Log = fs
+
+		// If we are soliciting leafnode connections and we are sharing a system account and do not disable it with a hint,
+		// we want to move to observer mode so that we extend the solicited cluster or supercluster but do not form our own.
+		cfg.Observer = s.canExtendOtherDomain() && s.getOpts().JetStreamExtHint != jsNoExtend
+
+		var bootstrap bool
+		if ps, err := readPeerState(storeDir); err != nil {
+			s.Noticef("JetStream cluster bootstrapping")
+			bootstrap = true
+			peers := s.ActivePeers()
+			s.Debugf("JetStream cluster initial peers: %+v", peers)
+			if err := s.bootstrapRaftNode(cfg, peers, false); err != nil {
+				fs.Stop()
+				return nil, err
+			}
+			if cfg.Observer {
+				s.Noticef("Turning JetStream metadata controller Observer Mode on")
+				s.Noticef("In cases where the JetStream domain is not intended to be extended through a SYS account leaf node connection")
+				s.Noticef("and waiting for leader election until first contact is not acceptable,")
+				s.Noticef(`manually disable Observer Mode by setting the JetStream Option "extension_hint: %s"`, jsNoExtend)
+			}
+		} else {
+			s.Noticef("JetStream cluster recovering state")
+			// correlate the value of observer with observations from a previous run.
+			if cfg.Observer {
+				switch ps.domainExt {
+				case extExtended:
+					s.Noticef("Keeping JetStream metadata controller Observer Mode on - due to previous contact")
+				case extNotExtended:
+					s.Noticef("Turning JetStream metadata controller Observer Mode off - due to previous contact")
+					cfg.Observer = false
+				case extUndetermined:
+					s.Noticef("Turning JetStream metadata controller Observer Mode on - no previous contact")
+					s.Noticef("In cases where the JetStream domain is not intended to be extended through a SYS account leaf node connection")
+					s.Noticef("and waiting for leader election until first contact is not acceptable,")
+					s.Noticef(`manually disable Observer Mode by setting the JetStream Option "extension_hint: %s"`, jsNoExtend)
+				}
+			} else {
+				// To track possible configuration changes, responsible for an altered value of cfg.Observer,
+				// set extension state to undetermined.
+				ps.domainExt = extUndetermined
+				if err := writePeerState(storeDir, ps); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		// Start up our meta node.
+		n, err := s.startRaftNode(accName, cfg, pprofLabels{
+			"type":    "metaleader",
+			"account": accName,
+		})
+		if err != nil {
+			s.Warnf("Could not start metadata controller: %v", err)
+			return nil, err
+		}
+
+		// If we are bootstrapped with no state, start campaign early.
+		if bootstrap {
+			n.Campaign()
+		}
+
+		return n, nil
+	}
+	var store StreamStore
+	if storage == FileStorage {
+		opts := s.getOpts()
+		fs, err := newFileStoreWithCreated(
+			FileStoreConfig{StoreDir: storeDir, BlockSize: defaultMediumBlockSize, AsyncFlush: false, SyncAlways: opts.SyncAlways, SyncInterval: opts.SyncInterval, srv: s},
+			StreamConfig{Name: rgName, Storage: FileStorage, Metadata: labels},
+			time.Now().UTC(),
+			s.jsKeyGen(opts.JetStreamKey, rgName),
+			s.jsKeyGen(opts.JetStreamOldKey, rgName),
+		)
+		if err != nil {
+			s.Errorf("Error creating filestore WAL: %v", err)
+			return nil, err
+		}
+		store = fs
+	} else {
+		ms, err := newMemStore(&StreamConfig{Name: rgName, Storage: MemoryStorage})
+		if err != nil {
+			s.Errorf("Error creating memstore WAL: %v", err)
+			return nil, err
+		}
+		store = ms
+	}
+
+	cfg.Log = store
+
+	if _, err := readPeerState(storeDir); err != nil {
+		if err := s.bootstrapRaftNode(cfg, rgPeers, true); err != nil {
+			store.Stop()
+			return nil, err
+		}
+	}
+
+	n, err := s.startRaftNode(accName, cfg, labels)
+	if err != nil || n == nil {
+		s.Debugf("Error creating raft group: %v", err)
+		return nil, err
+	}
+	return n, nil
+}
+
+// Persist the initial group membership. This does not start a consensus engine.
+func (s *Server) bootstrapRaftNode(cfg *RaftConfig, knownPeers []string, allPeersKnown bool) error {
+	if cfg == nil {
+		return errNilCfg
+	}
+	// Check validity of peers if presented.
+	for _, p := range knownPeers {
+		if len(p) != idLen {
+			return fmt.Errorf("raft: illegal peer: %q", p)
+		}
+	}
+	expected := len(knownPeers)
+	// Adjust the estimate if not all peers are known.
+	if !allPeersKnown {
+		s.Debugf("Determining expected peer size for JetStream meta group")
+		if expected < 2 {
+			expected = 2
+		}
+		opts := s.getOpts()
+		nrs := len(opts.Routes)
+
+		cn := s.ClusterName()
+		ngwps := 0
+		for _, gw := range opts.Gateway.Gateways {
+			// Ignore our own cluster if specified.
+			if gw.Name == cn {
+				continue
+			}
+			// Each configured gateway URL represents one remote endpoint, so
+			// count it as a single peer. We must not resolve the host and add
+			// one per returned address: a hostname on a dual-stack host (e.g.
+			// "localhost" -> 127.0.0.1 + ::1) would then count the same server
+			// multiple times, inflating the expected meta-group size above the
+			// real node count and preventing meta leader election.
+			ngwps += len(gw.URLs)
+		}
+
+		if expected < nrs+ngwps {
+			expected = nrs + ngwps
+			s.Debugf("Adjusting expected peer set size to %d with %d known", expected, len(knownPeers))
+		}
+	}
+
+	// Check the store directory. If we have a memory based WAL we need to make sure the directory is setup.
+	if stat, err := os.Stat(cfg.Store); os.IsNotExist(err) {
+		if err := os.MkdirAll(cfg.Store, defaultDirPerms); err != nil {
+			return fmt.Errorf("raft: could not create storage directory - %v", err)
+		}
+	} else if stat == nil || !stat.IsDir() {
+		return fmt.Errorf("raft: storage directory is not a directory")
+	}
+	tmpfile, err := os.CreateTemp(cfg.Store, "_test_")
+	if err != nil {
+		return fmt.Errorf("raft: storage directory is not writable")
+	}
+	tmpfile.Close()
+	os.Remove(tmpfile.Name())
+
+	return writePeerState(cfg.Store, &peerState{knownPeers, expected, extUndetermined})
+}
+
+// Pool for appendEntry re-use.
+var aePool = sync.Pool{
+	New: func() any {
+		return &appendEntry{}
+	},
+}
+
+// Create a new appendEntry.
+func newAppendEntry(leader string, term, commit, pterm, pindex uint64, entries []*Entry) *appendEntry {
+	ae := aePool.Get().(*appendEntry)
+	ae.leader, ae.term, ae.commit, ae.pterm, ae.pindex, ae.entries = leader, term, commit, pterm, pindex, entries
+	ae.lterm, ae.reply, ae.sub, ae.buf = 0, _EMPTY_, nil, nil
+	return ae
+}
+
+// Will return this append entry, and its interior entries to their respective pools.
+func (ae *appendEntry) returnToPool() {
+	ae.entries, ae.buf, ae.sub, ae.reply = nil, nil, nil, _EMPTY_
+	aePool.Put(ae)
+}
+
+func decodePeerState(buf []byte) (*peerState, error) {
+	if len(buf) < 8 {
+		return nil, errCorruptPeers
+	}
+	var le = binary.LittleEndian
+	ps := &peerState{clusterSize: int(le.Uint32(buf[0:]))}
+	expectedPeers := int(le.Uint32(buf[4:]))
+	buf = buf[8:]
+	if expectedPeers < 0 || expectedPeers > len(buf)/idLen {
+		return nil, errCorruptPeers
+	}
+	ri := 0
+	for range expectedPeers {
+		ps.knownPeers = append(ps.knownPeers, string(buf[ri:ri+idLen]))
+		ri += idLen
+	}
+	if len(buf[ri:]) >= 2 {
+		ps.domainExt = extensionState(le.Uint16(buf[ri:]))
+	}
+	return ps, nil
+}
+
+func readPeerState(sd string) (ps *peerState, err error) {
+	<-dios
+	buf, err := os.ReadFile(filepath.Join(sd, peerStateFile))
+	dios <- struct{}{}
+
+	if err != nil {
+		return nil, err
+	}
+	return decodePeerState(buf)
 }

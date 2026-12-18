@@ -14,6 +14,8 @@
 // Do not exlude this file with the !skip_js_tests since those helpers
 // are also used by MQTT.
 
+//go:build !quasar
+
 package server
 
 import (
@@ -25,6 +27,14 @@ import (
 	"testing"
 	"time"
 )
+
+func init() {
+	// Speed up raft for tests.
+	hbInterval = 50 * time.Millisecond
+	minElectionTimeout = 1500 * time.Millisecond
+	maxElectionTimeout = jsTestLeaderTimeout
+	lostQuorumCheck = 4 * hbInterval
+}
 
 type stateMachine interface {
 	server() *Server

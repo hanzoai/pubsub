@@ -36,10 +36,10 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 	"hanzo.ai/pubsub/conf"
 	"hanzo.ai/pubsub/server/certidp"
 	"hanzo.ai/pubsub/server/certstore"
-	"github.com/nats-io/nkeys"
 )
 
 var allowUnknownTopLevelField = int32(0)
@@ -590,6 +590,11 @@ type Options struct {
 
 	// configDigest represents the state of configuration.
 	configDigest string
+
+	// QuasarStore supplies an isolated, linearizable store for embedded servers.
+	// Each call must return a separately closable handle to the same cluster.
+	QuasarStore func() (QuasarKV, error) `json:"-"`
+	QuasarPeers []string                 `json:"-"`
 }
 
 // WebsocketOpts are options for websocket
@@ -796,6 +801,7 @@ func (o *Options) Clone() *Options {
 	}
 	clone := &Options{}
 	*clone = *o
+	clone.QuasarPeers = copyStrings(o.QuasarPeers)
 	if o.Users != nil {
 		clone.Users = make([]*User, len(o.Users))
 		for i, user := range o.Users {

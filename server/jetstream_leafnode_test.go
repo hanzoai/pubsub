@@ -1292,7 +1292,7 @@ func TestJetStreamLeafNodeJSClusterMigrateRecovery(t *testing.T) {
 	// notice that they're no longer receiving AEs from a leader, as
 	// they should have been forced into observer mode. Check that
 	// this is the case.
-	time.Sleep(maxElectionTimeout)
+	time.Sleep(jsTestLeaderTimeout)
 	for _, s := range lnc.servers {
 		s.rnMu.RLock()
 		for name, n := range s.raftNodes {
@@ -1315,7 +1315,7 @@ func TestJetStreamLeafNodeJSClusterMigrateRecovery(t *testing.T) {
 
 	// Wait for nodes to notice they are no longer in observer mode
 	// and to leave observer mode.
-	time.Sleep(maxElectionTimeout)
+	time.Sleep(jsTestLeaderTimeout)
 	for _, s := range lnc.servers {
 		s.rnMu.RLock()
 		for _, n := range s.raftNodes {
@@ -1380,7 +1380,7 @@ func TestJetStreamLeafNodeJSClusterMigrateRecoveryWithDelay(t *testing.T) {
 	// this is the case.
 	// We expect the nodes to become observers after the delay time.
 	now := time.Now()
-	timeout := maxElectionTimeout + delay
+	timeout := jsTestLeaderTimeout + delay
 	success := false
 	for time.Since(now) <= timeout {
 		allObservers := true
@@ -1414,7 +1414,7 @@ func TestJetStreamLeafNodeJSClusterMigrateRecoveryWithDelay(t *testing.T) {
 
 	// Wait for nodes to notice they are no longer in observer mode
 	// and to leave observer mode.
-	time.Sleep(maxElectionTimeout)
+	time.Sleep(jsTestLeaderTimeout)
 	for _, s := range lnc.servers {
 		s.rnMu.RLock()
 		for _, n := range s.raftNodes {

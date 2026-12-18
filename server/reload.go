@@ -1516,6 +1516,9 @@ func (s *Server) reloadOptions(curOpts, newOpts *Options) error {
 	// applications starting NATS Server programmatically).
 	newOpts.CustomClientAuthentication = curOpts.CustomClientAuthentication
 	newOpts.CustomRouterAuthentication = curOpts.CustomRouterAuthentication
+	// Consensus transport and placement are process-lifetime embedder options.
+	newOpts.QuasarStore = curOpts.QuasarStore
+	newOpts.QuasarPeers = slices.Clone(curOpts.QuasarPeers)
 	if curOpts.tlsPolicy != nil {
 		if err := newOpts.SetTLSPolicy(curOpts.tlsPolicy); err != nil {
 			return err
@@ -1608,6 +1611,9 @@ func (s *Server) diffOptions(newOpts *Options) ([]option, error) {
 			continue
 		}
 		optName := strings.ToLower(field.Name)
+		if optName == "quasarstore" || optName == "quasarpeers" {
+			continue
+		}
 		if skipTKeys && optName == "trustedkeys" {
 			// TrustedOperators and TrustedKeys change is not supported. During options
 			// validation, if they are both specified, a conflict error is returned.

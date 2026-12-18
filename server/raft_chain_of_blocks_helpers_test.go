@@ -19,6 +19,8 @@
 // replica should be identical. This invariant is easy to verify in test settings, because if at any point a replica
 // delivered (hashed) a different value, then all subsequent hashes will diverge from the rest.
 
+//go:build !quasar
+
 package server
 
 import (

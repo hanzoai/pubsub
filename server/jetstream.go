@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -31,11 +32,11 @@ import (
 	"time"
 
 	"github.com/hanzos3/highwayhash"
+	"github.com/nats-io/nkeys"
+	"github.com/nats-io/nuid"
 	"hanzo.ai/pubsub/server/gsl"
 	"hanzo.ai/pubsub/server/sysmem"
 	"hanzo.ai/pubsub/server/tpm"
-	"github.com/nats-io/nkeys"
-	"github.com/nats-io/nuid"
 )
 
 // JetStreamConfig determines this server's configuration.
@@ -510,6 +511,22 @@ func (s *Server) enableJetStream(cfg JetStreamConfig) error {
 
 	// Indicate if we will be standalone for checking resource reservations, etc.
 	js.setJetStreamStandAlone(standAlone && !canExtend)
+
+	// Inspect consensus metadata before restoring any account data, including
+	// when an operator accidentally restarts a broker without cluster routes.
+	if sys := s.SystemAccount(); sys != nil {
+		dir := filepath.Join(cfg.StoreDir, sys.Name, defaultStoreDirName, defaultMetaGroupName)
+		if err := s.checkConsensusStore(dir); err != nil {
+			return err
+		}
+		if standAlone && !canExtend {
+			if _, err := os.Stat(filepath.Join(dir, quasarMarker)); err == nil {
+				return errors.New("quasar: refusing to open a clustered store in standalone mode")
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
 
 	// Enable accounts and restore state before starting clustering.
 	if err := s.enableJetStreamAccounts(); err != nil {

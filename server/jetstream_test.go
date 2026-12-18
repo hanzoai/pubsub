@@ -41,11 +41,11 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/server/sysmem"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/server/sysmem"
 )
 
 func TestJetStreamBasicNilConfig(t *testing.T) {
@@ -18517,6 +18517,14 @@ func TestJetStreamMirroringClipStartSeq(t *testing.T) {
 	}
 }
 
+// The delayed response queue observes only the group shutdown signal.
+type delayedResponseNode struct {
+	ConsensusNode
+	quit chan struct{}
+}
+
+func (n *delayedResponseNode) QuitC() <-chan struct{} { return n.quit }
+
 func TestJetStreamDelayedAPIResponses(t *testing.T) {
 	tdir := t.TempDir()
 	tmpl := `
@@ -18559,7 +18567,7 @@ func TestJetStreamDelayedAPIResponses(t *testing.T) {
 	check("request4", "response4")
 
 	// Verify that if a raft group is canceled, the delayed API response is canceled too.
-	node := &raft{quit: make(chan struct{})}
+	node := &delayedResponseNode{quit: make(chan struct{})}
 	g := &raftGroup{node: node}
 	// Send delayed API response with this raft group
 	s.sendDelayedAPIErrResponse(nil, acc, "E", _EMPTY_, "request5", "response5", g, 250*time.Millisecond)

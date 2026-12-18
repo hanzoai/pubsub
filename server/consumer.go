@@ -1642,7 +1642,7 @@ func (o *consumer) setLeader(isLeader bool) error {
 				o.mu.Lock()
 				// We are moving from R1 to clustered.
 				o.pch = make(chan struct{}, 1)
-				go o.loopAndForwardProposals(o.qch)
+				go o.loopAndForwardProposals(o.qch, consumerProposalEpoch(o.node))
 				if o.phead != nil {
 					select {
 					case o.pch <- struct{}{}:
@@ -1769,6 +1769,7 @@ func (o *consumer) setLeader(isLeader bool) error {
 		o.qch = make(chan struct{})
 		qch := o.qch
 		node := o.node
+		epoch := consumerProposalEpoch(node)
 		if node != nil && o.pch == nil {
 			o.pch = make(chan struct{}, 1)
 		}
@@ -1817,7 +1818,7 @@ func (o *consumer) setLeader(isLeader bool) error {
 			o.checkPendingRequests()
 			go func() {
 				setGoRoutineLabels(labels)
-				o.loopAndForwardProposals(qch)
+				o.loopAndForwardProposals(qch, epoch)
 			}()
 		}
 
@@ -1827,6 +1828,11 @@ func (o *consumer) setLeader(isLeader bool) error {
 		if o.qch != nil {
 			close(o.qch)
 			o.qch = nil
+		}
+		if _, ok := o.node.(*quasarNode); ok {
+			// Never replay speculative ACKs or deliveries from an old writer.
+			// A new writer restores the committed consumer state.
+			o.phead, o.ptail, o.pch = nil, nil, nil
 		}
 		// Stop any inactivity timers. Should only be running on leaders.
 		stopAndClearTimer(&o.dtmr)
@@ -2883,25 +2889,67 @@ func (o *consumer) resetLocalStartingSeq(seq uint64) {
 	o.ldt, o.lat = time.Time{}, time.Time{}
 }
 
-func (o *consumer) loopAndForwardProposals(qch chan struct{}) {
-	// On exit make sure we nil out pch.
-	defer func() {
-		o.mu.Lock()
-		o.pch = nil
-		o.mu.Unlock()
-	}()
+// Capture the writer epoch before starting the goroutine. A delayed loop
+// must never enqueue old deliveries or ACKs under the next writer.
+func consumerProposalEpoch(node RaftNode) uint64 {
+	if q, ok := node.(*quasarNode); ok {
+		return q.Term()
+	}
+	return 0
+}
 
+func (o *consumer) loopAndForwardProposals(qch chan struct{}, epoch uint64) {
 	o.mu.RLock()
 	node, pch := o.node, o.pch
+	q, _ := node.(*quasarNode)
+	stale := q != nil && o.qch != qch
 	o.mu.RUnlock()
+	if stale {
+		return
+	}
+	defer func() {
+		o.mu.Lock()
+		// A successor can already have installed its own proposal loop.
+		if o.pch == pch {
+			o.pch = nil
+		}
+		o.mu.Unlock()
+	}()
 
 	if node == nil || pch == nil {
 		return
 	}
 
+	submit := func(entries []*Entry) error {
+		if q == nil {
+			_ = node.ProposeMulti(entries)
+			return nil
+		}
+		q.mu.Lock()
+		if q.h.Epoch != epoch {
+			q.mu.Unlock()
+			return errNotLeader
+		}
+		// The consumer has advanced its local delivery/ACK state already.
+		// A rejection must fence this writer before it can admit any later
+		// batch. Recovery reloads the last committed state on promotion.
+		err := q.proposeMultiLocked(entries)
+		if err != nil && q.active {
+			q.yield = true
+			q.setActive(false)
+			q.wakeUp()
+		}
+		q.mu.Unlock()
+		if err != nil {
+			q.s.RateLimitWarnf("Quasar consumer group %q rejected a proposal batch: %v", q.group, err)
+		}
+		return err
+	}
+
 	forwardProposals := func() error {
 		o.mu.Lock()
-		if o.node == nil || !o.node.Leader() {
+		if o.node == nil || (q == nil && !o.node.Leader()) ||
+			(q != nil && (o.node != node || o.qch != qch || o.pch != pch)) {
 			o.mu.Unlock()
 			return errors.New("no longer leader")
 		}
@@ -2915,20 +2963,24 @@ func (o *consumer) loopAndForwardProposals(qch chan struct{}) {
 			entries = append(entries, newEntry(EntryNormal, proposal.data))
 			sz += len(proposal.data)
 			if sz > maxBatch {
-				node.ProposeMulti(entries)
+				if err := submit(entries); err != nil {
+					return err
+				}
 				// We need to re-create `entries` because there is a reference
 				// to it in the node's pae map.
 				sz, entries = 0, nil
 			}
 		}
 		if len(entries) > 0 {
-			node.ProposeMulti(entries)
+			return submit(entries)
 		}
 		return nil
 	}
 
 	// In case we have anything pending on entry.
-	forwardProposals()
+	if err := forwardProposals(); err != nil && q != nil {
+		return
+	}
 
 	for {
 		select {

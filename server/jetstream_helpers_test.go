@@ -44,13 +44,10 @@ import (
 
 // Support functions
 
+const jsTestLeaderTimeout = 3500 * time.Millisecond
+
 func init() {
-	// Speed up raft for tests.
-	hbInterval = 50 * time.Millisecond
-	minElectionTimeout = 1500 * time.Millisecond
-	maxElectionTimeout = 3500 * time.Millisecond
 	lostQuorumInterval = 2 * time.Second
-	lostQuorumCheck = 4 * hbInterval
 
 	// For statz and jetstream placement speedups as well.
 	statszRateLimit = 0
@@ -1600,7 +1597,7 @@ func (c *cluster) leader() *Server {
 
 func (c *cluster) expectNoLeader() {
 	c.t.Helper()
-	expires := time.Now().Add(maxElectionTimeout)
+	expires := time.Now().Add(jsTestLeaderTimeout)
 	for time.Now().Before(expires) {
 		if c.leader() == nil {
 			return
