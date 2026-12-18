@@ -34,31 +34,25 @@ COPY . /src
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/data /out/pubsub-conf && \
     go build -trimpath \
     -ldflags "-w -X server.serverVersion=${VERSION} -X server.gitCommit=${GIT_COMMIT}" \
     -o /out/pubsub .
 
-FROM alpine:3.22 AS root
-RUN apk add --no-cache ca-certificates tzdata && \
-    mkdir -p /pubsub/conf /data && \
-    chown -R 65532:65532 /pubsub /data
-
-FROM scratch
+FROM oci.hanzo.ai/hanzoai/os:static@sha256:0d8f6776f97603a6679597fab8bfd9325283011a80f27304b2129d1b26b9b555
 
 LABEL org.opencontainers.image.title="Hanzo PubSub"
 LABEL org.opencontainers.image.description="NATS-compatible pub/sub messaging — Hanzo PubSub"
 LABEL org.opencontainers.image.vendor="Hanzo AI"
 LABEL org.opencontainers.image.source="https://github.com/hanzoai/pubsub"
 
-COPY --from=root /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=root /usr/share/zoneinfo /usr/share/zoneinfo
-COPY --from=root --chown=65532:65532 /data /data
-COPY --from=root --chown=65532:65532 /pubsub /pubsub
-COPY docker/nats-server.conf                  /pubsub/conf/server.conf
-COPY --from=builder /out/pubsub               /bin/pubsub
+COPY --from=builder --chown=65532:65532 /out/data        /data
+COPY --from=builder --chown=65532:65532 /out/pubsub-conf /pubsub/conf
+COPY docker/nats-server.conf                             /pubsub/conf/server.conf
+COPY --from=builder /out/pubsub                          /bin/pubsub
 
 USER 65532:65532
-EXPOSE 4222 8222 6222 5222
+EXPOSE 4222 8222 6222 5222 9222 9280
 
 ENTRYPOINT ["/bin/pubsub"]
 CMD ["-c", "/pubsub/conf/server.conf"]

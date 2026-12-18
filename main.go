@@ -186,6 +186,7 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	mgmtCfg := mgmt.Config{
 		NATSServer: s,
+		ServerOpts: opts,
 		Logger:     logger,
 		HTTPToken:  os.Getenv("PUBSUB_HTTP_TOKEN"),
 		ZAPSecret:  []byte(os.Getenv("PUBSUB_ZAP_SECRET")),

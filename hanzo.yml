@@ -13,14 +13,11 @@
 # too, and it is the part of the whole-repo check that does not need a cluster.
 
 images:
-  # ghcr.io/hanzoai/pubsub was built by a reusable in hanzoai/.github called from
-  # .github/workflows/deploy.yml. github.com is no longer where this repo's
-  # pipeline lives, so the image is declared here and built by the same lane
-  # that gates it — one build, one place.
+  # Canonical OCI image published to oci.hanzo.ai/hanzoai/pubsub (zero ghcr.io).
   - name: pubsub
     context: .
     dockerfile: Dockerfile
-    repo: ghcr.io/hanzoai/pubsub
+    repo: oci.hanzo.ai/hanzoai/pubsub
 
 test:
   - name: build
