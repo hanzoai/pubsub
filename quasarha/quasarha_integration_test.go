@@ -419,6 +419,33 @@ func TestStandaloneQuasarHAR3ToR1MigrationAndStandbyReplication(t *testing.T) {
 	}
 }
 
+func TestReplicatorAccountsFromMultiAccountConfig(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "server.conf")
+	cfgText := `
+accounts {
+  hanzo {
+    users: [{user: cloud, password: "secret-cloud-pass"}]
+    jetstream { max_file: 1GB, max_mem: 64MB }
+  }
+  qual {
+    users: [{user: qual, password: "secret-qual-pass"}]
+    jetstream { max_file: 128MB, max_mem: 16MB }
+  }
+}
+`
+	if err := os.WriteFile(conf, []byte(cfgText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := server.ProcessConfigFile(conf)
+	if err != nil {
+		t.Fatalf("ProcessConfigFile: %v", err)
+	}
+	accs := ReplicatorAccountsFromOptions(opts)
+	if len(accs) != 2 {
+		t.Fatalf("expected 2 replicator accounts from multi-account config, got %d (%+v)", len(accs), accs)
+	}
+}
+
 func netListenLocal(t *testing.T) (int, error) {
 	t.Helper()
 	opts := &server.Options{Host: "127.0.0.1", Port: -1}
