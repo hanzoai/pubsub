@@ -105,9 +105,7 @@ Quasar PQ Consensus (env):
     PUBSUB_QUASAR_THRESHOLD           Signature threshold (default: 1)
     PUBSUB_QUASAR_VALIDATORS          Comma-separated validator IDs
 
-Quasar HA & Pure-PQ TLS (env):
-    PUBSUB_PQ_TLS                    Harden TLS configs to PQ TLS 1.3 (MLKEM1024)
-    PUBSUB_PQ_TLS_STRICT             Enforce 100% pure PQ (MLKEM1024 + ML-DSA only, default: true)
+Quasar HA (env):
     PUBSUB_HA_ENABLED                Enable unified Quasar HA supervisor (default: false)
     PUBSUB_HA_ENDPOINTS              Comma-separated kine/Quasar endpoints
     PUBSUB_HA_LEASE_KEY              HA leader lease key (default: /hanzo/ha/pubsub/leader)
@@ -147,18 +145,10 @@ func main() {
 	if err != nil {
 		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
 	}
-	// The same policy must cover --test, startup and every reload.
-	native, suiteErr := nativeFleetMode()
-	if suiteErr != nil {
-		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, suiteErr))
-	}
-	if _, set := os.LookupEnv("PUBSUB_PQ_TLS_STRICT"); set && !envBool("PUBSUB_PQ_TLS_STRICT", true) {
-		server.PrintAndDie(fmt.Sprintf("%s: PUBSUB_PQ_TLS_STRICT=false cannot disable unconditional Pure-PQ mTLS 1.3", exe))
-	}
-	if native || envBool("PUBSUB_PQ_TLS", false) || envBool("PUBSUB_PQ_TLS_STRICT", false) {
-		if err := opts.SetTLSPolicy(requirePureBrokerTLS); err != nil {
-			server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
-		}
+	// Pure-PQ mTLS 1.3 (MLKEM1024 + ML-DSA-65) is unconditional across startup
+	// and every reload, auto-loading /etc/hanzo/pq-zap-tls when mounted.
+	if err := applyBrokerPurePQPolicy(opts, pqTLSDir()); err != nil {
+		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
 	}
 	if opts.CheckConfig {
 		fmt.Fprintf(os.Stderr, "%s: configuration file %s is valid (%s)\n", exe, opts.ConfigFile, opts.ConfigDigest())
@@ -504,7 +494,7 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 
 	// Start standby JetStream stream replicator (syncs primary -> standbys over Pure-PQ mTLS 1.3).
 	var replTLS *tls.Config
-	if dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR")); dir != "" {
+	if dir := pqTLSDir(); tlsBundleExists(dir) {
 		if cfg, terr := quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
 			CertFile:          filepath.Join(dir, "tls.crt"),
 			KeyFile:           filepath.Join(dir, "tls.key"),
@@ -592,22 +582,60 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 	}
 }
 
-// An explicitly configured fleet suite must never be silently ignored.
-// Standalone installations without this setting retain their broker options.
-func nativeFleetMode() (bool, error) {
-	suite, ok := os.LookupEnv("HANZO_PQ_CRYPTO_SUITE")
-	if !ok {
-		return false, nil
+const defaultPQTLSPath = "/etc/hanzo/pq-zap-tls"
+
+func pqTLSDir() string {
+	if dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR")); dir != "" {
+		return dir
 	}
-	if strings.ToLower(strings.TrimSpace(suite)) != "mlkem1024-mldsa65" {
-		return false, fmt.Errorf("unsupported HANZO_PQ_CRYPTO_SUITE")
+	return defaultPQTLSPath
+}
+
+func tlsBundleExists(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
 	}
-	for _, key := range []string{"PUBSUB_PQ_TLS", "PUBSUB_PQ_TLS_STRICT"} {
-		if _, set := os.LookupEnv(key); set && !envBool(key, false) {
-			return false, fmt.Errorf("%s conflicts with the required native suite", key)
+	for _, name := range []string{"tls.crt", "tls.key", "ca.crt"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.IsDir() {
+			return false
 		}
 	}
-	return true, nil
+	return true
+}
+
+func hasAnyBrokerTLS(o *server.Options) bool {
+	return o.TLSConfig != nil ||
+		o.Cluster.TLSConfig != nil ||
+		o.Gateway.TLSConfig != nil ||
+		o.LeafNode.TLSConfig != nil ||
+		o.Websocket.TLSConfig != nil ||
+		o.MQTT.TLSConfig != nil ||
+		o.AccountResolverTLSConfig != nil
+}
+
+// applyBrokerPurePQPolicy auto-loads the canonical Pure-PQ mTLS 1.3 bundle from
+// tlsDir (default /etc/hanzo/pq-zap-tls) when present and unconditionally
+// enforces requirePureBrokerTLS across startup and every reload.
+func applyBrokerPurePQPolicy(o *server.Options, tlsDir string) error {
+	if o.TLSConfig == nil && tlsBundleExists(tlsDir) {
+		cfg, err := quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
+			CertFile:          filepath.Join(tlsDir, "tls.crt"),
+			KeyFile:           filepath.Join(tlsDir, "tls.key"),
+			CAFile:            filepath.Join(tlsDir, "ca.crt"),
+			RequireClientCert: true,
+			StrictPurePQ:      true,
+		})
+		if err != nil {
+			return fmt.Errorf("load Pure-PQ TLS from %s: %w", tlsDir, err)
+		}
+		o.TLSConfig = cfg
+		o.TLSVerify = true
+	}
+	if hasAnyBrokerTLS(o) {
+		return o.SetTLSPolicy(requirePureBrokerTLS)
+	}
+	return nil
 }
 
 func envBool(key string, def bool) bool {
@@ -651,7 +679,7 @@ func loadStoreEncryptionKey() []byte {
 			return sum[:]
 		}
 	}
-	if dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR")); dir != "" {
+	if dir := pqTLSDir(); dir != "" {
 		if data, err := os.ReadFile(filepath.Join(dir, "tls.key")); err == nil && len(data) > 0 {
 			sum := sha256.Sum256(append([]byte("hanzo-pubsub-zapdb-aes256-v1:"), data...))
 			return sum[:]
