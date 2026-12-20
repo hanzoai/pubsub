@@ -30,7 +30,7 @@ type fakeHanzodServer struct {
 	}
 	wantToken string
 	down      bool
-	domains   []string
+	services  []string
 }
 
 func newFakeHanzodServer(wantToken string) (*fakeHanzodServer, *httptest.Server) {
@@ -71,9 +71,9 @@ func (f *fakeHanzodServer) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"exists": true, "mod_rev": rec.modRev, "key": key, "value": rec.val})
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/ha/leases/create":
 		var body struct {
-			Key    string          `json:"key"`
-			Domain string          `json:"domain"`
-			Value  json.RawMessage `json:"value"`
+			Key     string          `json:"key"`
+			Service string          `json:"service"`
+			Value   json.RawMessage `json:"value"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if cur, exists := f.records[body.Key]; exists {
@@ -89,12 +89,12 @@ func (f *fakeHanzodServer) handle(w http.ResponseWriter, r *http.Request) {
 			val    json.RawMessage
 			epoch  uint64
 		}{modRev: f.rev, val: body.Value, epoch: wl.Epoch}
-		f.domains = append(f.domains, body.Domain)
+		f.services = append(f.services, body.Service)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "exists": true, "mod_rev": f.rev, "key": body.Key, "value": body.Value})
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/ha/leases/cas":
 		var body struct {
 			Key            string          `json:"key"`
-			Domain         string          `json:"domain"`
+			Service        string          `json:"service"`
 			ExpectedModRev int64           `json:"expected_mod_rev"`
 			Value          json.RawMessage `json:"value"`
 		}
@@ -171,7 +171,6 @@ func TestHanzodStoreSupervisorElectionFailoverAndQuorumLoss(t *testing.T) {
 	makeSup := func(id, addr string) *Supervisor {
 		sup, err := NewSupervisor(SupervisorConfig{
 			HanzodEndpoints: []string{deadSrv.URL, liveSrv.URL},
-			HanzodDomain:    "data.pubsub",
 			HanzodTokenFile: tokFile,
 			LeaseKey:        DefaultLeaseKey,
 			Self:            ha.Member{ID: id, Addr: addr},
@@ -198,6 +197,11 @@ func TestHanzodStoreSupervisorElectionFailoverAndQuorumLoss(t *testing.T) {
 	if !stA.IsPrimary || stA.Epoch != 1 {
 		t.Fatalf("expected supA primary at epoch 1, got %+v", stA)
 	}
+	fake.mu.Lock()
+	if len(fake.services) != 1 || fake.services[0] != "pubsub" {
+		t.Fatalf("expected create service=pubsub, got %v", fake.services)
+	}
+	fake.mu.Unlock()
 
 	stB, err := supB.Step(ctx)
 	if err != nil {

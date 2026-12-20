@@ -30,7 +30,7 @@ const (
 // hanzod's `/v1/ha/leases` API (zero etcd/kine :2379 side-channel).
 type HanzodStoreConfig struct {
 	Endpoints    []string
-	Domain       string
+	Service      string
 	Token        string
 	TokenFile    string
 	TLSConfig    *tls.Config
@@ -42,10 +42,10 @@ type HanzodStoreConfig struct {
 
 // HanzodStore implements hanzo.ai/ha/lease.Store directly against hanzod's
 // Quasar HA `/v1/ha/leases` endpoints, so leader transitions commit to hanzod's
-// StateLedger (`ha.domains.pubsub`) without touching kine :2379.
+// StateLedger (`ha.pubsub`) without touching kine :2379.
 type HanzodStore struct {
 	endpoints []string
-	domain    string
+	service   string
 	token     string
 	tokenFile string
 	timeout   time.Duration
@@ -120,13 +120,13 @@ func NewHanzodStore(cfg HanzodStoreConfig) (*HanzodStore, error) {
 			Timeout:   timeout,
 		}
 	}
-	domain := strings.TrimSpace(cfg.Domain)
-	if domain == "" {
-		domain = string(DomainPubSub)
+	service := strings.TrimSpace(cfg.Service)
+	if service == "" {
+		service = DefaultService
 	}
 	return &HanzodStore{
 		endpoints: eps,
-		domain:    domain,
+		service:   service,
 		token:     strings.TrimSpace(cfg.Token),
 		tokenFile: strings.TrimSpace(cfg.TokenFile),
 		timeout:   timeout,
@@ -275,9 +275,9 @@ func (s *HanzodStore) Get(ctx context.Context, key string) (lease.Record, error)
 // Create atomically creates key in hanzod's Quasar backend if absent.
 func (s *HanzodStore) Create(ctx context.Context, key string, next lease.WriterLease) (bool, lease.Record, error) {
 	status, parsed, err := s.doJSON(ctx, http.MethodPost, "/v1/ha/leases/create", map[string]any{
-		"key":    key,
-		"domain": s.domain,
-		"value":  next,
+		"key":     key,
+		"service": s.service,
+		"value":   next,
 	})
 	if err != nil {
 		return false, lease.Record{}, err
@@ -296,7 +296,7 @@ func (s *HanzodStore) Create(ctx context.Context, key string, next lease.WriterL
 func (s *HanzodStore) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, next lease.WriterLease) (bool, lease.Record, error) {
 	status, parsed, err := s.doJSON(ctx, http.MethodPost, "/v1/ha/leases/cas", map[string]any{
 		"key":              key,
-		"domain":           s.domain,
+		"service":          s.service,
 		"expected_mod_rev": expectedModRev,
 		"value":            next,
 	})
