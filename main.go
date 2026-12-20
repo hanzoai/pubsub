@@ -364,15 +364,36 @@ func hardenServerPQTLS(opts *server.Options, strict bool) {
 }
 
 func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logger *slog.Logger) func() {
+	var hanzodEndpoints []string
+	for _, rawEnv := range []string{"PUBSUB_HA_HANZOD_ENDPOINTS", "HANZO_HA_ENDPOINTS", "HANZO_HA_URL"} {
+		if v := strings.TrimSpace(os.Getenv(rawEnv)); v != "" {
+			for _, ep := range strings.Split(v, ",") {
+				if ep = strings.TrimSpace(ep); ep != "" {
+					hanzodEndpoints = append(hanzodEndpoints, ep)
+				}
+			}
+			if len(hanzodEndpoints) > 0 {
+				break
+			}
+		}
+	}
 	var endpoints []string
 	for _, ep := range strings.Split(os.Getenv("PUBSUB_HA_ENDPOINTS"), ",") {
 		if ep = strings.TrimSpace(ep); ep != "" {
 			endpoints = append(endpoints, ep)
 		}
 	}
-	if len(endpoints) == 0 {
-		logger.Error("PUBSUB_HA_ENABLED=true requires PUBSUB_HA_ENDPOINTS")
+	if len(hanzodEndpoints) == 0 && len(endpoints) == 0 {
+		logger.Error("PUBSUB_HA_ENABLED=true requires PUBSUB_HA_HANZOD_ENDPOINTS (or HANZO_HA_ENDPOINTS / PUBSUB_HA_ENDPOINTS)")
 		return nil
+	}
+	haDomain := strings.TrimSpace(os.Getenv("HANZO_HA_DOMAIN"))
+	if haDomain == "" {
+		haDomain = string(quasarha.DomainPubSub)
+	}
+	haTokenFile := strings.TrimSpace(os.Getenv("PUBSUB_HA_HANZOD_TOKEN_FILE"))
+	if haTokenFile == "" {
+		haTokenFile = strings.TrimSpace(os.Getenv("HANZO_HA_TOKEN_FILE"))
 	}
 	strictPQ := envBool("PUBSUB_PQ_TLS_STRICT", true)
 	var storeTLS *tls.Config
@@ -446,8 +467,11 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 	}
 
 	sup, err := quasarha.NewSupervisor(quasarha.SupervisorConfig{
-		Endpoints:      endpoints,
-		StoreTLS:       storeTLS,
+		HanzodEndpoints: hanzodEndpoints,
+		HanzodDomain:    haDomain,
+		HanzodTokenFile: haTokenFile,
+		Endpoints:       endpoints,
+		StoreTLS:        storeTLS,
 		RequireStorePQ: envBool("PUBSUB_HA_STORE_REQUIRE_PQ", false),
 		StrictPurePQ:   strictPQ,
 		LeaseKey:       strings.TrimSpace(os.Getenv("PUBSUB_HA_LEASE_KEY")),

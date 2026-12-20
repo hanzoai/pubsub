@@ -25,6 +25,9 @@ import (
 func main() {
 	host, _ := os.Hostname()
 	var (
+		hanzodEndpoints   = flag.String("hanzod-endpoints", envDefault("PUBSUB_HA_HANZOD_ENDPOINTS", envDefault("HANZO_HA_ENDPOINTS", "")), "comma-separated hanzod /v1/ha endpoints")
+		hanzodDomain      = flag.String("ha-domain", envDefault("HANZO_HA_DOMAIN", string(quasarha.DomainPubSub)), "Quasar HA domain name")
+		hanzodTokenFile   = flag.String("hanzod-token-file", envDefault("PUBSUB_HA_HANZOD_TOKEN_FILE", envDefault("HANZO_HA_TOKEN_FILE", "")), "bearer token file for hanzod /v1/ha/leases")
 		endpoints         = flag.String("endpoints", envDefault("PUBSUB_HA_ENDPOINTS", ""), "comma-separated kine/Quasar endpoints")
 		leaseKey          = flag.String("lease-key", envDefault("PUBSUB_HA_LEASE_KEY", quasarha.DefaultLeaseKey), "HA leader lease key")
 		nodeID            = flag.String("node-id", envDefault("PUBSUB_HA_NODE_ID", host), "stable node ID")
@@ -56,9 +59,10 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	hanzodEpList := splitCSV(*hanzodEndpoints)
 	epList := splitCSV(*endpoints)
-	if len(epList) == 0 {
-		fmt.Fprintln(os.Stderr, "pubsubha: --endpoints or PUBSUB_HA_ENDPOINTS is required")
+	if len(hanzodEpList) == 0 && len(epList) == 0 {
+		fmt.Fprintln(os.Stderr, "pubsubha: --hanzod-endpoints or --endpoints is required")
 		os.Exit(2)
 	}
 
@@ -95,6 +99,9 @@ func main() {
 
 	var proxy *quasarha.PQProxy
 	sup, err := quasarha.NewSupervisor(quasarha.SupervisorConfig{
+		HanzodEndpoints:   hanzodEpList,
+		HanzodDomain:      *hanzodDomain,
+		HanzodTokenFile:   *hanzodTokenFile,
 		Endpoints:         epList,
 		StoreTLS:          storeTLS,
 		RequireStorePQ:    *storeRequirePQ,
