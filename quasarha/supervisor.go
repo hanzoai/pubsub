@@ -92,22 +92,19 @@ func NewKineStore(cfg KineStoreConfig) (*kine.Store, error) {
 		Dial:        cfg.Dial,
 	}
 	if cfg.TLSConfig != nil {
-		if cfg.StrictPurePQ {
-			pureTLS := PurePQTLSConfig(cfg.TLSConfig)
-			if kineCfg.Dial == nil {
-				kineCfg.Dial = func(endpoints []string, dt time.Duration) (kine.KVClient, error) {
-					return clientv3.New(clientv3.Config{
-						Endpoints:            endpoints,
-						DialTimeout:          dt,
-						DialKeepAliveTime:    defaultKeepAliveTime,
-						DialKeepAliveTimeout: defaultKeepAliveTimeout,
-						PermitWithoutStream:  true,
-						TLS:                  pureTLS.Clone(),
-					})
-				}
+		pureTLS := PurePQTLSConfig(cfg.TLSConfig)
+		kineCfg.TLSConfig = pureTLS
+		if kineCfg.Dial == nil {
+			kineCfg.Dial = func(endpoints []string, dt time.Duration) (kine.KVClient, error) {
+				return clientv3.New(clientv3.Config{
+					Endpoints:            endpoints,
+					DialTimeout:          dt,
+					DialKeepAliveTime:    defaultKeepAliveTime,
+					DialKeepAliveTimeout: defaultKeepAliveTimeout,
+					PermitWithoutStream:  true,
+					TLS:                  pureTLS.Clone(),
+				})
 			}
-		} else {
-			kineCfg.TLSConfig = PQTLSConfig(cfg.TLSConfig)
 		}
 	}
 	return kine.NewStore(kineCfg), nil

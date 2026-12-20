@@ -30,6 +30,7 @@ import (
 	"lux.network/zap"
 
 	"hanzo.ai/pubsub/internal/store"
+	"hanzo.ai/pubsub/quasarha"
 )
 
 // Type aliases to the upstream consensus quasar primitives.
@@ -247,6 +248,11 @@ func New(cfg Config) (*Quasar, error) {
 		return nil, fmt.Errorf("quasar: init validator keys: %w", err)
 	}
 
+	zapTLS := cfg.ZAPTLS
+	if zapTLS != nil {
+		zapTLS = quasarha.PurePQTLSConfig(zapTLS)
+	}
+
 	node := zap.NewNode(zap.NodeConfig{
 		NodeID:      "quasar-" + validatorID,
 		ServiceType: "_pubsub-quasar._tcp",
@@ -254,7 +260,7 @@ func New(cfg Config) (*Quasar, error) {
 		Address:     cfg.ZAPAddr,
 		Logger:      cfg.Logger,
 		NoDiscovery: !cfg.ZAPDiscover,
-		TLS:         cfg.ZAPTLS,
+		TLS:         zapTLS,
 	})
 
 	peersCopy := make([]string, 0, len(cfg.ZAPPeers))

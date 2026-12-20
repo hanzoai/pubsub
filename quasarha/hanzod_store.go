@@ -109,11 +109,7 @@ func NewHanzodStore(cfg HanzodStoreConfig) (*HanzodStore, error) {
 			IdleConnTimeout:     60 * time.Second,
 		}
 		if cfg.TLSConfig != nil {
-			if cfg.StrictPurePQ {
-				tr.TLSClientConfig = PurePQTLSConfig(cfg.TLSConfig)
-			} else {
-				tr.TLSClientConfig = PQTLSConfig(cfg.TLSConfig)
-			}
+			tr.TLSClientConfig = PurePQTLSConfig(cfg.TLSConfig)
 		}
 		client = &http.Client{
 			Transport: tr,

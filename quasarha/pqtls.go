@@ -12,6 +12,7 @@ import (
 	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -42,14 +43,11 @@ var (
 )
 
 // IsAllowedPQCurve reports whether id is an allowed post-quantum TLS 1.3 key
-// exchange group. In strict mode only pure ML-KEM-1024 (tls.MLKEM1024) is
-// allowed. In non-strict mode tls.X25519MLKEM768 is also allowed as a fallback.
-// Classical curves (P-256, P-384, P-521, X25519) are NEVER allowed.
-func IsAllowedPQCurve(id tls.CurveID, strict bool) bool {
-	if id == tls.MLKEM1024 {
-		return true
-	}
-	return !strict && id == tls.X25519MLKEM768
+// exchange group. Strictly enforces pure FIPS 203 ML-KEM-1024 (tls.MLKEM1024)
+// unconditionally — hybrid X25519MLKEM768 and classical curves (P-256, P-384,
+// P-521, X25519) are NEVER allowed.
+func IsAllowedPQCurve(id tls.CurveID, _ bool) bool {
+	return id == tls.MLKEM1024
 }
 
 // VerifyPurePQCert checks key parameters separately from the signature.
@@ -97,14 +95,14 @@ func PurePQTLSConfig(base *tls.Config) *tls.Config {
 	return buildPQTLSConfig(base, true)
 }
 
-// PQTLSConfig returns a cloned *tls.Config enforcing Post-Quantum TLS 1.3 with
-// ML-KEM-1024 preferred and X25519MLKEM768 as the only fallback. Classical
-// curves (P-256, P-384, P-521, X25519-only) and TLS < 1.3 are strictly rejected.
+// PQTLSConfig returns a cloned *tls.Config unconditionally enforcing 100% pure
+// Post-Quantum mTLS 1.3 (ML-KEM-1024 + ML-DSA-65 leaves / ML-DSA-65/87 CAs).
+// Hybrid X25519MLKEM768 and classical curves are strictly rejected.
 func PQTLSConfig(base *tls.Config) *tls.Config {
-	return buildPQTLSConfig(base, false)
+	return PurePQTLSConfig(base)
 }
 
-func buildPQTLSConfig(base *tls.Config, strict bool) *tls.Config {
+func buildPQTLSConfig(base *tls.Config, _ bool) *tls.Config {
 	var cfg *tls.Config
 	if base != nil {
 		cfg = base.Clone()
@@ -116,23 +114,19 @@ func buildPQTLSConfig(base *tls.Config, strict bool) *tls.Config {
 	cfg.MinVersion = tls.VersionTLS13
 	cfg.MaxVersion = tls.VersionTLS13
 	cfg.SessionTicketsDisabled = true
-	if strict {
-		cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
-		cfg.ClientAuth = tls.RequireAndVerifyClientCert
-		cfg.InsecureSkipVerify = false
-		// A returned config replaces every guard above. Require static
-		// policy on strict endpoints, including when selecting by SNI.
-		if cfg.GetConfigForClient != nil {
-			cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
-				return nil, errors.New("quasarha: dynamic TLS configuration is disabled in strict mode")
-			}
+	cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	cfg.InsecureSkipVerify = false
+	// A returned config replaces every guard above. Require static
+	// policy on strict endpoints, including when selecting by SNI.
+	if cfg.GetConfigForClient != nil {
+		cfg.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return nil, errors.New("quasarha: dynamic TLS configuration is disabled in strict mode")
 		}
-	} else {
-		cfg.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
 	}
 
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if err := verifyPQConnection(cs, strict); err != nil {
+		if err := verifyPQConnection(cs, true); err != nil {
 			return err
 		}
 		if priorVerify != nil {
@@ -199,8 +193,8 @@ type TLSFiles struct {
 	StrictPurePQ bool
 }
 
-// LoadPQTLSConfig loads PEM credentials from files and wraps them with
-// PurePQTLSConfig (when files.StrictPurePQ) or PQTLSConfig.
+// LoadPQTLSConfig loads PEM credentials from files and unconditionally enforces
+// strict Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65 leaves / ML-DSA-65/87 CAs).
 func LoadPQTLSConfig(files TLSFiles) (*tls.Config, error) {
 	base := &tls.Config{
 		ServerName: files.ServerName,
@@ -221,15 +215,13 @@ func LoadPQTLSConfig(files TLSFiles) (*tls.Config, error) {
 			return nil, fmt.Errorf("quasarha: parse leaf certificate: %w", err)
 		}
 		cert.Leaf = leaf
-		if files.StrictPurePQ {
-			for i, raw := range cert.Certificate {
-				parsed, parseErr := x509.ParseCertificate(raw)
-				if parseErr != nil {
-					return nil, fmt.Errorf("quasarha: parse certificate chain entry: %w", parseErr)
-				}
-				if err := VerifyPurePQChainEntry(parsed, i); err != nil {
-					return nil, err
-				}
+		for i, raw := range cert.Certificate {
+			parsed, parseErr := x509.ParseCertificate(raw)
+			if parseErr != nil {
+				return nil, fmt.Errorf("quasarha: parse certificate chain entry: %w", parseErr)
+			}
+			if err := VerifyPurePQChainEntry(parsed, i); err != nil {
+				return nil, err
 			}
 		}
 		base.Certificates = []tls.Certificate{cert}
@@ -240,19 +232,38 @@ func LoadPQTLSConfig(files TLSFiles) (*tls.Config, error) {
 			return nil, fmt.Errorf("quasarha: read CA file: %w", err)
 		}
 		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caPEM) {
+		rest := caPEM
+		found := 0
+		for len(rest) > 0 {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			parsed, parseErr := x509.ParseCertificate(block.Bytes)
+			if parseErr != nil {
+				return nil, fmt.Errorf("quasarha: parse CA certificate: %w", parseErr)
+			}
+			if !parsed.IsCA {
+				return nil, fmt.Errorf("%w: CA file contains non-CA certificate %q", ErrClassicalCryptoRejected, parsed.Subject.CommonName)
+			}
+			if err := VerifyPurePQCert(parsed); err != nil {
+				return nil, err
+			}
+			pool.AddCert(parsed)
+			found++
+		}
+		if found == 0 {
 			return nil, errors.New("quasarha: failed to parse CA PEM")
 		}
 		base.RootCAs = pool
 		base.ClientCAs = pool
 	}
-	if files.RequireClientCert {
-		base.ClientAuth = tls.RequireAndVerifyClientCert
-	}
-	if files.StrictPurePQ {
-		return PurePQTLSConfig(base), nil
-	}
-	return PQTLSConfig(base), nil
+	base.ClientAuth = tls.RequireAndVerifyClientCert
+	return PurePQTLSConfig(base), nil
 }
 
 // NewPurePQListener wraps inner with a strict pure-PQ TLS 1.3 listener
@@ -328,23 +339,19 @@ func NewPQProxy(cfg PQProxyConfig) (*PQProxy, error) {
 		logger = slog.Default()
 	}
 
-	var serverTLS, upstreamTLS *tls.Config
-	if cfg.StrictPurePQ {
-		if cfg.UpstreamTLS == nil {
-			host, _, err := net.SplitHostPort(cfg.TargetAddr)
-			if err != nil || !net.ParseIP(host).IsLoopback() {
-				return nil, errors.New("quasarha: strict proxy requires upstream mTLS outside numeric loopback")
-			}
+	if cfg.ServerTLS.ClientCAs == nil {
+		return nil, errors.New("quasarha: strict Pure-PQ mTLS proxy requires ServerTLS.ClientCAs (one-way TLS forbidden)")
+	}
+	if cfg.UpstreamTLS == nil {
+		host, _, err := net.SplitHostPort(cfg.TargetAddr)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			return nil, errors.New("quasarha: strict proxy requires upstream mTLS outside numeric loopback")
 		}
-		serverTLS = PurePQTLSConfig(cfg.ServerTLS)
-		if cfg.UpstreamTLS != nil {
-			upstreamTLS = PurePQTLSConfig(cfg.UpstreamTLS)
-		}
-	} else {
-		serverTLS = PQTLSConfig(cfg.ServerTLS)
-		if cfg.UpstreamTLS != nil {
-			upstreamTLS = PQTLSConfig(cfg.UpstreamTLS)
-		}
+	}
+	serverTLS := PurePQTLSConfig(cfg.ServerTLS)
+	var upstreamTLS *tls.Config
+	if cfg.UpstreamTLS != nil {
+		upstreamTLS = PurePQTLSConfig(cfg.UpstreamTLS)
 	}
 
 	return &PQProxy{
