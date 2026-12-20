@@ -8,8 +8,13 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"hanzo.ai/pubsub/server"
 )
@@ -104,20 +109,86 @@ func TestPureBrokerRequiresClientAndRouteTLS(t *testing.T) {
 	}
 }
 
-func TestNativeFleetMode(t *testing.T) {
-	t.Setenv("HANZO_PQ_CRYPTO_SUITE", "mlkem1024-mldsa65")
-	t.Setenv("PUBSUB_PQ_TLS", "true")
-	t.Setenv("PUBSUB_PQ_TLS_STRICT", "true")
-	if ok, err := nativeFleetMode(); !ok || err != nil {
-		t.Fatalf("suite rejected: %v", err)
+func TestApplyBrokerPurePQPolicy_AutoLoadAndIgnoreLegacyEnv(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
 	}
+	now := time.Now().Add(-time.Minute)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-pubsub-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "hanzo-pq-zap.internal"},
+		DNSNames:     []string{"hanzo-pq-zap.internal"},
+		NotBefore:    now,
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tls.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tls.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: leafKeyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Leftover legacy PQ toggle env vars must never crash or weaken Pure-PQ mTLS 1.3.
+	t.Setenv("PUBSUB_PQ_TLS", "false")
 	t.Setenv("PUBSUB_PQ_TLS_STRICT", "false")
-	if _, err := nativeFleetMode(); err == nil {
-		t.Fatal("accepted downgrade")
-	}
-	t.Setenv("PUBSUB_PQ_TLS_STRICT", "true")
 	t.Setenv("HANZO_PQ_CRYPTO_SUITE", "invalid")
-	if _, err := nativeFleetMode(); err == nil {
-		t.Fatal("ignored unrecognized suite")
+
+	opts := &server.Options{}
+	if err := applyBrokerPurePQPolicy(opts, dir); err != nil {
+		t.Fatalf("applyBrokerPurePQPolicy: %v", err)
+	}
+	if opts.TLSConfig == nil || opts.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert ||
+		len(opts.TLSConfig.CurvePreferences) != 1 || opts.TLSConfig.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("expected auto-loaded unconditional Pure-PQ mTLS 1.3 config, got %+v", opts.TLSConfig)
+	}
+
+	// Default dir resolves to /etc/hanzo/pq-zap-tls when HANZO_PQ_TLS_DIR is unset.
+	t.Setenv("HANZO_PQ_TLS_DIR", "")
+	if got := pqTLSDir(); got != defaultPQTLSPath {
+		t.Fatalf("pqTLSDir() = %q, want %q", got, defaultPQTLSPath)
+	}
+
+	// Store encryption key falls back to pqTLSDir()/tls.key.
+	t.Setenv("PUBSUB_STORE_KEY", "")
+	t.Setenv("PUBSUB_STORE_KEY_FILE", "")
+	t.Setenv("HANZO_PQ_TLS_DIR", dir)
+	if key := loadStoreEncryptionKey(); len(key) != 32 {
+		t.Fatalf("loadStoreEncryptionKey len = %d, want 32", len(key))
 	}
 }
