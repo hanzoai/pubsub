@@ -131,14 +131,20 @@ type Status struct {
 
 // SupervisorConfig configures a unified Quasar HA Supervisor for Hanzo PubSub.
 type SupervisorConfig struct {
-	// Store optionally supplies a lease.Store directly (e.g. *kine.Store,
-	// *lease.QuorumStore, or *lease.MemoryStore). If nil, Endpoints must be
-	// non-empty and a *kine.Store is constructed automatically.
-	Store          lease.Store
-	Endpoints      []string
-	StoreTLS       *tls.Config
-	RequireStorePQ bool
-	StrictPurePQ   bool
+	// Store optionally supplies a lease.Store directly (e.g. *HanzodStore,
+	// *kine.Store, *lease.QuorumStore, or *lease.MemoryStore). When nil,
+	// HanzodEndpoints is preferred (native hanzod /v1/ha/leases); Endpoints
+	// targeting :3690 or /v1/ha also route to HanzodStore, while legacy :2379
+	// endpoints fall back to *kine.Store.
+	Store           lease.Store
+	HanzodEndpoints []string
+	HanzodDomain    string
+	HanzodToken     string
+	HanzodTokenFile string
+	Endpoints       []string
+	StoreTLS        *tls.Config
+	RequireStorePQ  bool
+	StrictPurePQ    bool
 
 	// LeaseKey defaults to DefaultLeaseKey ("/hanzo/ha/pubsub/leader").
 	LeaseKey string
@@ -169,6 +175,7 @@ type Supervisor struct {
 	elector           *lease.Elector
 	store             lease.Store
 	ownedKine         *kine.Store
+	ownedHanzod       *HanzodStore
 	leaseKey          string
 	self              ha.Member
 	reconcileInterval time.Duration
@@ -197,21 +204,43 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 
 	store := cfg.Store
 	var ownedKine *kine.Store
+	var ownedHanzod *HanzodStore
 	if store == nil {
-		if len(cfg.Endpoints) == 0 {
-			return nil, fmt.Errorf("%w: store or kine endpoints are required", lease.ErrInvalidConfig)
+		hanzodEps := cfg.HanzodEndpoints
+		if len(hanzodEps) == 0 && len(cfg.Endpoints) > 0 && IsHanzodEndpoint(cfg.Endpoints[0]) {
+			hanzodEps = cfg.Endpoints
 		}
-		ks, err := NewKineStore(KineStoreConfig{
-			Endpoints:    cfg.Endpoints,
-			TLSConfig:    cfg.StoreTLS,
-			RequirePQ:    cfg.RequireStorePQ,
-			StrictPurePQ: cfg.StrictPurePQ,
-		})
-		if err != nil {
-			return nil, err
+		if len(hanzodEps) > 0 {
+			hs, err := NewHanzodStore(HanzodStoreConfig{
+				Endpoints:    hanzodEps,
+				Domain:       cfg.HanzodDomain,
+				Token:        cfg.HanzodToken,
+				TokenFile:    cfg.HanzodTokenFile,
+				TLSConfig:    cfg.StoreTLS,
+				RequirePQ:    cfg.RequireStorePQ,
+				StrictPurePQ: cfg.StrictPurePQ,
+			})
+			if err != nil {
+				return nil, err
+			}
+			store = hs
+			ownedHanzod = hs
+		} else {
+			if len(cfg.Endpoints) == 0 {
+				return nil, fmt.Errorf("%w: store, hanzod endpoints, or kine endpoints are required", lease.ErrInvalidConfig)
+			}
+			ks, err := NewKineStore(KineStoreConfig{
+				Endpoints:    cfg.Endpoints,
+				TLSConfig:    cfg.StoreTLS,
+				RequirePQ:    cfg.RequireStorePQ,
+				StrictPurePQ: cfg.StrictPurePQ,
+			})
+			if err != nil {
+				return nil, err
+			}
+			store = ks
+			ownedKine = ks
 		}
-		store = ks
-		ownedKine = ks
 	}
 
 	ttl := cfg.LeaseTTL
@@ -238,6 +267,7 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	sup := &Supervisor{
 		store:             store,
 		ownedKine:         ownedKine,
+		ownedHanzod:       ownedHanzod,
 		leaseKey:          leaseKey,
 		self:              cfg.Self,
 		reconcileInterval: reconcile,
@@ -280,6 +310,9 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	if err != nil {
 		if ownedKine != nil {
 			ownedKine.Close()
+		}
+		if ownedHanzod != nil {
+			ownedHanzod.Close()
 		}
 		return nil, err
 	}
@@ -483,6 +516,9 @@ func (s *Supervisor) Close() {
 	}
 	if s.ownedKine != nil {
 		s.ownedKine.Close()
+	}
+	if s.ownedHanzod != nil {
+		s.ownedHanzod.Close()
 	}
 }
 
