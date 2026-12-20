@@ -29,7 +29,10 @@ const (
 	// DefaultLeaseKey is the canonical Quasar HA leader lease key for Hanzo PubSub.
 	DefaultLeaseKey = "/hanzo/ha/pubsub/leader"
 
-	// DomainPubSub is the isolated Quasar consensus domain for Hanzo PubSub.
+	// DefaultService is the canonical logical service name for Hanzo PubSub.
+	DefaultService = "pubsub"
+
+	// DomainPubSub is the Quasar authority identifier for Hanzo PubSub certificates.
 	DomainPubSub haquasar.Domain = "data.pubsub"
 
 	defaultLeaseTTL          = 15 * time.Second
@@ -138,7 +141,6 @@ type SupervisorConfig struct {
 	// endpoints fall back to *kine.Store.
 	Store           lease.Store
 	HanzodEndpoints []string
-	HanzodDomain    string
 	HanzodToken     string
 	HanzodTokenFile string
 	Endpoints       []string
@@ -213,7 +215,7 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 		if len(hanzodEps) > 0 {
 			hs, err := NewHanzodStore(HanzodStoreConfig{
 				Endpoints:    hanzodEps,
-				Domain:       cfg.HanzodDomain,
+				Service:      DefaultService,
 				Token:        cfg.HanzodToken,
 				TokenFile:    cfg.HanzodTokenFile,
 				TLSConfig:    cfg.StoreTLS,

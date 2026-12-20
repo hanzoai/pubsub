@@ -25,9 +25,8 @@ import (
 func main() {
 	host, _ := os.Hostname()
 	var (
-		hanzodEndpoints   = flag.String("hanzod-endpoints", envDefault("PUBSUB_HA_HANZOD_ENDPOINTS", envDefault("HANZO_HA_ENDPOINTS", "")), "comma-separated hanzod /v1/ha endpoints")
-		hanzodDomain      = flag.String("ha-domain", envDefault("HANZO_HA_DOMAIN", string(quasarha.DomainPubSub)), "Quasar HA domain name")
-		hanzodTokenFile   = flag.String("hanzod-token-file", envDefault("PUBSUB_HA_HANZOD_TOKEN_FILE", envDefault("HANZO_HA_TOKEN_FILE", "")), "bearer token file for hanzod /v1/ha/leases")
+		hanzodEndpoints   = flag.String("hanzod-endpoints", envDefault("HA_ENDPOINTS", envDefault("PUBSUB_HA_HANZOD_ENDPOINTS", envDefault("HANZO_HA_ENDPOINTS", ""))), "comma-separated hanzod /v1/ha endpoints")
+		hanzodTokenFile   = flag.String("hanzod-token-file", envDefault("HA_TOKEN_FILE", envDefault("PUBSUB_HA_HANZOD_TOKEN_FILE", envDefault("HANZO_HA_TOKEN_FILE", ""))), "bearer token file for hanzod /v1/ha/leases")
 		endpoints         = flag.String("endpoints", envDefault("PUBSUB_HA_ENDPOINTS", ""), "comma-separated kine/Quasar endpoints")
 		leaseKey          = flag.String("lease-key", envDefault("PUBSUB_HA_LEASE_KEY", quasarha.DefaultLeaseKey), "HA leader lease key")
 		nodeID            = flag.String("node-id", envDefault("PUBSUB_HA_NODE_ID", host), "stable node ID")
@@ -100,7 +99,6 @@ func main() {
 	var proxy *quasarha.PQProxy
 	sup, err := quasarha.NewSupervisor(quasarha.SupervisorConfig{
 		HanzodEndpoints:   hanzodEpList,
-		HanzodDomain:      *hanzodDomain,
 		HanzodTokenFile:   *hanzodTokenFile,
 		Endpoints:         epList,
 		StoreTLS:          storeTLS,
