@@ -56,6 +56,15 @@ func main() {
 	)
 	flag.Parse()
 
+	if !*tlsStrictPQ {
+		fmt.Fprintln(os.Stderr, "pubsubha: --tls-strict-pq=false / PUBSUB_PQ_TLS_STRICT=false cannot disable unconditional Pure-PQ mTLS 1.3")
+		os.Exit(2)
+	}
+	if !*tlsVerifyClient {
+		fmt.Fprintln(os.Stderr, "pubsubha: --tls-verify-client=false / PUBSUB_PQ_TLS_VERIFY=false cannot disable unconditional mTLS")
+		os.Exit(2)
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	hanzodEpList := splitCSV(*hanzodEndpoints)
@@ -69,10 +78,11 @@ func main() {
 	if *storeCert != "" || *storeKey != "" || *storeCA != "" {
 		var err error
 		storeTLS, err = quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
-			CertFile:     *storeCert,
-			KeyFile:      *storeKey,
-			CAFile:       *storeCA,
-			StrictPurePQ: *tlsStrictPQ,
+			CertFile:          *storeCert,
+			KeyFile:           *storeKey,
+			CAFile:            *storeCA,
+			RequireClientCert: true,
+			StrictPurePQ:      true,
 		})
 		if err != nil {
 			logger.Error("failed to load store PQ TLS config", "error", err)
@@ -87,8 +97,8 @@ func main() {
 			CertFile:          *tlsCert,
 			KeyFile:           *tlsKey,
 			CAFile:            *tlsCA,
-			RequireClientCert: *tlsVerifyClient,
-			StrictPurePQ:      *tlsStrictPQ,
+			RequireClientCert: true,
+			StrictPurePQ:      true,
 		})
 		if err != nil {
 			logger.Error("failed to load server PQ TLS config", "error", err)

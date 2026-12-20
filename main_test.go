@@ -58,12 +58,12 @@ func TestHardenServerPQTLS(t *testing.T) {
 		}
 	})
 
-	t.Run("non_strict_pq_fallback", func(t *testing.T) {
+	t.Run("non_strict_arg_still_enforces_pure_pq", func(t *testing.T) {
 		opts := newOpts()
 		hardenServerPQTLS(opts, false)
 		got := opts.Cluster.TLSConfig.CurvePreferences
-		if len(got) != 2 || got[0] != tls.MLKEM1024 || got[1] != tls.X25519MLKEM768 {
-			t.Fatalf("cluster curves = %v, want [MLKEM1024 X25519MLKEM768]", got)
+		if len(got) != 1 || got[0] != tls.MLKEM1024 {
+			t.Fatalf("cluster curves = %v, want [MLKEM1024] unconditionally", got)
 		}
 	})
 }

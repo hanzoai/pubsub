@@ -152,13 +152,12 @@ func main() {
 	if suiteErr != nil {
 		server.PrintAndDie(fmt.Sprintf("%s: %s", exe, suiteErr))
 	}
+	if _, set := os.LookupEnv("PUBSUB_PQ_TLS_STRICT"); set && !envBool("PUBSUB_PQ_TLS_STRICT", true) {
+		server.PrintAndDie(fmt.Sprintf("%s: PUBSUB_PQ_TLS_STRICT=false cannot disable unconditional Pure-PQ mTLS 1.3", exe))
+	}
 	if native || envBool("PUBSUB_PQ_TLS", false) || envBool("PUBSUB_PQ_TLS_STRICT", false) {
-		if native || envBool("PUBSUB_PQ_TLS_STRICT", true) {
-			if err := opts.SetTLSPolicy(requirePureBrokerTLS); err != nil {
-				server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
-			}
-		} else {
-			hardenServerPQTLS(opts, false)
+		if err := opts.SetTLSPolicy(requirePureBrokerTLS); err != nil {
+			server.PrintAndDie(fmt.Sprintf("%s: %s", exe, err))
 		}
 	}
 	if opts.CheckConfig {
@@ -335,11 +334,8 @@ func requirePureBrokerTLS(o *server.Options) error {
 	return nil
 }
 
-func hardenServerPQTLS(opts *server.Options, strict bool) {
-	wrap := quasarha.PQTLSConfig
-	if strict {
-		wrap = quasarha.PurePQTLSConfig
-	}
+func hardenServerPQTLS(opts *server.Options, _ bool) {
+	wrap := quasarha.PurePQTLSConfig
 	if opts.TLSConfig != nil {
 		opts.TLSConfig = wrap(opts.TLSConfig)
 	}
@@ -394,7 +390,6 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 	if haTokenFile == "" {
 		haTokenFile = strings.TrimSpace(os.Getenv("HANZO_HA_TOKEN_FILE"))
 	}
-	strictPQ := envBool("PUBSUB_PQ_TLS_STRICT", true)
 	var storeTLS *tls.Config
 	if cert, key, ca := os.Getenv("PUBSUB_HA_STORE_TLS_CERT"), os.Getenv("PUBSUB_HA_STORE_TLS_KEY"), os.Getenv("PUBSUB_HA_STORE_TLS_CA"); cert != "" || key != "" || ca != "" {
 		var err error
@@ -402,7 +397,7 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 			CertFile:     cert,
 			KeyFile:      key,
 			CAFile:       ca,
-			StrictPurePQ: strictPQ,
+			StrictPurePQ: true,
 		})
 		if err != nil {
 			logger.Error("failed to load Quasar HA store PQ TLS config", "error", err)
@@ -471,7 +466,7 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 		Endpoints:       endpoints,
 		StoreTLS:        storeTLS,
 		RequireStorePQ:  envBool("PUBSUB_HA_STORE_REQUIRE_PQ", false),
-		StrictPurePQ:    strictPQ,
+		StrictPurePQ:    true,
 		LeaseKey:        strings.TrimSpace(os.Getenv("PUBSUB_HA_LEASE_KEY")),
 		Self:            ha.Member{ID: nodeID, Addr: nodeAddr},
 		Peers:           quasarha.ParsePeers(os.Getenv("PUBSUB_HA_PEERS")),
@@ -507,15 +502,16 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 		go labeler.RunReconcileLoop(haCtx, sup, 10*time.Second)
 	}
 
-	// Start standby JetStream stream replicator (syncs primary -> standbys without Raft).
+	// Start standby JetStream stream replicator (syncs primary -> standbys over Pure-PQ mTLS 1.3).
 	var replTLS *tls.Config
 	if dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR")); dir != "" {
 		if cfg, terr := quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
-			CertFile:     filepath.Join(dir, "tls.crt"),
-			KeyFile:      filepath.Join(dir, "tls.key"),
-			CAFile:       filepath.Join(dir, "ca.crt"),
-			ServerName:   "pubsub",
-			StrictPurePQ: false,
+			CertFile:          filepath.Join(dir, "tls.crt"),
+			KeyFile:           filepath.Join(dir, "tls.key"),
+			CAFile:            filepath.Join(dir, "ca.crt"),
+			ServerName:        "pubsub",
+			RequireClientCert: true,
+			StrictPurePQ:      true,
 		}); terr == nil {
 			replTLS = cfg
 		}
@@ -588,7 +584,7 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 			logger.Error("Quasar HA probe server error", "error", err)
 		}
 	}()
-	logger.Info("Quasar HA supervisor started", "node", nodeID, "probe_addr", ln.Addr(), "strict_pq", strictPQ)
+	logger.Info("Quasar HA supervisor started", "node", nodeID, "probe_addr", ln.Addr(), "strict_pq", true)
 
 	return func() {
 		haCancel()

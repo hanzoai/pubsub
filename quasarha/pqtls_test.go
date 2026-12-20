@@ -405,7 +405,7 @@ func TestPurePQRejectsClassicalKEMsAndTLS12(t *testing.T) {
 	}
 }
 
-func TestPQTLSConfigFallbackStillRejectsClassicalKEMs(t *testing.T) {
+func TestPQTLSConfigEnforcesStrictPurePQRejectsHybridAndClassicalKEMs(t *testing.T) {
 	pki := newMLDSA65PKI(t)
 
 	srvCfg := PQTLSConfig(&tls.Config{
@@ -414,34 +414,18 @@ func TestPQTLSConfigFallbackStillRejectsClassicalKEMs(t *testing.T) {
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 	})
 
-	// Non-strict PQTLSConfig accepts X25519MLKEM768 fallback...
-	hybridCli := &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
-		Certificates:     []tls.Certificate{pki.clientCert},
-		RootCAs:          pki.caPool,
-		ServerName:       "localhost",
-	}
-	srvState, cliState, srvErr, cliErr := runTLSHandshake(t, srvCfg, hybridCli)
-	if srvErr != nil || cliErr != nil {
-		t.Fatalf("expected non-strict PQTLSConfig to accept X25519MLKEM768 fallback: srvErr=%v cliErr=%v", srvErr, cliErr)
-	}
-	if srvState.CurveID != tls.X25519MLKEM768 || cliState.CurveID != tls.X25519MLKEM768 {
-		t.Fatalf("unexpected curve: srv=%s cli=%s", srvState.CurveID, cliState.CurveID)
-	}
-
-	// ...and STILL rejects classical P-256 and X25519!
-	for _, curve := range []tls.CurveID{tls.CurveP256, tls.CurveP384, tls.X25519} {
-		classicalCli := &tls.Config{
+	// PQTLSConfig unconditionally enforces Pure-PQ MLKEM1024 and rejects hybrid X25519MLKEM768 + all classical curves.
+	for _, curve := range []tls.CurveID{tls.X25519MLKEM768, tls.CurveP256, tls.CurveP384, tls.X25519} {
+		cli := &tls.Config{
 			MinVersion:       tls.VersionTLS13,
 			CurvePreferences: []tls.CurveID{curve},
 			Certificates:     []tls.Certificate{pki.clientCert},
 			RootCAs:          pki.caPool,
 			ServerName:       "localhost",
 		}
-		_, _, sErr, cErr := runTLSHandshake(t, srvCfg, classicalCli)
+		_, _, sErr, cErr := runTLSHandshake(t, srvCfg, cli)
 		if sErr == nil && cErr == nil {
-			t.Fatalf("expected non-strict PQTLSConfig to reject classical curve %s", curve)
+			t.Fatalf("expected PQTLSConfig to reject non-MLKEM1024 curve %s", curve)
 		}
 	}
 }
