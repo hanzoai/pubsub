@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/server"
 	"golang.org/x/time/rate"
+	"hanzo.ai/pubsub/server"
 )
 
 func checkFor(t testing.TB, totalWait, sleepDur time.Duration, f func() error) {

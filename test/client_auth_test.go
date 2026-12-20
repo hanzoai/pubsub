@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
+	"hanzo.ai/pubsub/server"
 )
 
 func TestMultipleUserAuth(t *testing.T) {

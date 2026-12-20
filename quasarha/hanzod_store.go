@@ -170,12 +170,12 @@ func (s *HanzodStore) advanceEndpoint() {
 }
 
 type hanzodLeaseResponse struct {
-	OK     bool              `json:"ok"`
-	Exists bool              `json:"exists"`
-	ModRev int64             `json:"mod_rev"`
-	Key    string            `json:"key"`
-	Value  json.RawMessage   `json:"value,omitempty"`
-	Error  string            `json:"error,omitempty"`
+	OK     bool            `json:"ok"`
+	Exists bool            `json:"exists"`
+	ModRev int64           `json:"mod_rev"`
+	Key    string          `json:"key"`
+	Value  json.RawMessage `json:"value,omitempty"`
+	Error  string          `json:"error,omitempty"`
 }
 
 func decodeHanzodRecord(resp hanzodLeaseResponse) (lease.Record, error) {

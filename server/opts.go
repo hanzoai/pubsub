@@ -36,10 +36,10 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 	"hanzo.ai/pubsub/conf"
 	"hanzo.ai/pubsub/server/certidp"
 	"hanzo.ai/pubsub/server/certstore"
-	"github.com/nats-io/nkeys"
 )
 
 var allowUnknownTopLevelField = int32(0)
@@ -406,57 +406,57 @@ type Options struct {
 	TraceVerbose    bool   `json:"-"`
 
 	// TraceHeaders if true will only trace message headers, not the payload.
-	TraceHeaders               bool          `json:"-"`
-	NoLog                      bool          `json:"-"`
-	NoSigs                     bool          `json:"-"`
-	NoSublistCache             bool          `json:"-"`
-	NoHeaderSupport            bool          `json:"-"`
-	DisableShortFirstPing      bool          `json:"-"`
-	Logtime                    bool          `json:"-"`
-	LogtimeUTC                 bool          `json:"-"`
-	MaxConn                    int           `json:"max_connections"`
-	MaxSubs                    int           `json:"max_subscriptions,omitempty"`
-	MaxSubTokens               uint8         `json:"-"`
-	Nkeys                      []*NkeyUser   `json:"-"`
-	Users                      []*User       `json:"-"`
-	Accounts                   []*Account    `json:"-"`
-	NoAuthUser                 string        `json:"-"`
-	DefaultSentinel            string        `json:"-"`
-	SystemAccount              string        `json:"-"`
-	NoSystemAccount            bool          `json:"-"`
-	Username                   string        `json:"-"`
-	Password                   string        `json:"-"`
-	ProxyRequired              bool          `json:"-"`
-	ProxyProtocol              bool          `json:"-"`
-	Authorization              string        `json:"-"`
-	AuthCallout                *AuthCallout  `json:"-"`
-	PingInterval               time.Duration `json:"ping_interval"`
-	MaxPingsOut                int           `json:"ping_max"`
-	HTTPHost                   string        `json:"http_host"`
-	HTTPPort                   int           `json:"http_port"`
-	HTTPBasePath               string        `json:"http_base_path"`
-	HTTPSPort                  int           `json:"https_port"`
-	AuthTimeout                float64       `json:"auth_timeout"`
-	MaxControlLine             int32         `json:"max_control_line"`
-	MaxPayload                 int32         `json:"max_payload"`
-	MaxPending                 int64         `json:"max_pending"`
-	NoFastProducerStall        bool          `json:"-"`
-	Cluster                    ClusterOpts   `json:"cluster,omitempty"`
-	Gateway                    GatewayOpts   `json:"gateway,omitempty"`
-	LeafNode                   LeafNodeOpts  `json:"leaf,omitempty"`
-	JetStream                  bool          `json:"jetstream"`
-	NoJetStreamStrict          bool          `json:"-"` // Strict by default.
-	JetStreamMaxMemory         int64         `json:"-"`
-	JetStreamMaxStore          int64         `json:"-"`
-	JetStreamDomain            string        `json:"-"`
+	TraceHeaders          bool          `json:"-"`
+	NoLog                 bool          `json:"-"`
+	NoSigs                bool          `json:"-"`
+	NoSublistCache        bool          `json:"-"`
+	NoHeaderSupport       bool          `json:"-"`
+	DisableShortFirstPing bool          `json:"-"`
+	Logtime               bool          `json:"-"`
+	LogtimeUTC            bool          `json:"-"`
+	MaxConn               int           `json:"max_connections"`
+	MaxSubs               int           `json:"max_subscriptions,omitempty"`
+	MaxSubTokens          uint8         `json:"-"`
+	Nkeys                 []*NkeyUser   `json:"-"`
+	Users                 []*User       `json:"-"`
+	Accounts              []*Account    `json:"-"`
+	NoAuthUser            string        `json:"-"`
+	DefaultSentinel       string        `json:"-"`
+	SystemAccount         string        `json:"-"`
+	NoSystemAccount       bool          `json:"-"`
+	Username              string        `json:"-"`
+	Password              string        `json:"-"`
+	ProxyRequired         bool          `json:"-"`
+	ProxyProtocol         bool          `json:"-"`
+	Authorization         string        `json:"-"`
+	AuthCallout           *AuthCallout  `json:"-"`
+	PingInterval          time.Duration `json:"ping_interval"`
+	MaxPingsOut           int           `json:"ping_max"`
+	HTTPHost              string        `json:"http_host"`
+	HTTPPort              int           `json:"http_port"`
+	HTTPBasePath          string        `json:"http_base_path"`
+	HTTPSPort             int           `json:"https_port"`
+	AuthTimeout           float64       `json:"auth_timeout"`
+	MaxControlLine        int32         `json:"max_control_line"`
+	MaxPayload            int32         `json:"max_payload"`
+	MaxPending            int64         `json:"max_pending"`
+	NoFastProducerStall   bool          `json:"-"`
+	Cluster               ClusterOpts   `json:"cluster,omitempty"`
+	Gateway               GatewayOpts   `json:"gateway,omitempty"`
+	LeafNode              LeafNodeOpts  `json:"leaf,omitempty"`
+	JetStream             bool          `json:"jetstream"`
+	NoJetStreamStrict     bool          `json:"-"` // Strict by default.
+	JetStreamMaxMemory    int64         `json:"-"`
+	JetStreamMaxStore     int64         `json:"-"`
+	JetStreamDomain       string        `json:"-"`
 	// QuasarHA enables standalone JetStream compatibility under Quasar HA
 	// (no NATS Raft clustering): R>1 streams/consumers on disk or requested by
 	// clients are transparently normalized to local R1 while Quasar handles HA.
-	QuasarHA                   bool          `json:"-"`
-	JetStreamExtHint           string        `json:"-"`
-	JetStreamKey               string        `json:"-"`
-	JetStreamOldKey            string        `json:"-"`
-	JetStreamCipher            StoreCipher   `json:"-"`
+	QuasarHA                   bool        `json:"-"`
+	JetStreamExtHint           string      `json:"-"`
+	JetStreamKey               string      `json:"-"`
+	JetStreamOldKey            string      `json:"-"`
+	JetStreamCipher            StoreCipher `json:"-"`
 	JetStreamUniqueTag         string
 	JetStreamLimits            JSLimitOpts
 	JetStreamTpm               JSTpmOpts

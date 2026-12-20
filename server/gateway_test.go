@@ -31,10 +31,10 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/logger"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 	"golang.org/x/crypto/ocsp"
+	"hanzo.ai/pubsub/logger"
 
 	. "hanzo.ai/pubsub/internal/ocsp"
 )

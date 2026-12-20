@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
+	"hanzo.ai/pubsub/server"
 )
 
 const dbgSubs = "$SYS.DEBUG.SUBSCRIBERS"

@@ -32,10 +32,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/pubsub/server/avl"
-	"hanzo.ai/pubsub/server/gsl"
 	"github.com/nats-io/nuid"
 	"golang.org/x/time/rate"
+	"hanzo.ai/pubsub/server/avl"
+	"hanzo.ai/pubsub/server/gsl"
 )
 
 // Headers sent with Request Timeout

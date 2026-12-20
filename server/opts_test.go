@@ -31,9 +31,9 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/conf"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
+	"hanzo.ai/pubsub/conf"
 )
 
 func checkOptionsEqual(t *testing.T, golden, opts *Options) {

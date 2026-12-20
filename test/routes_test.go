@@ -25,9 +25,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"hanzo.ai/pubsub/internal/testhelper"
 	"hanzo.ai/pubsub/server"
-	"github.com/nats-io/nats.go"
 )
 
 const clientProtoInfo = 1

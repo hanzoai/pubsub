@@ -25,8 +25,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/server/gsl"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/server/gsl"
 )
 
 func TestMemStoreBasics(t *testing.T) {

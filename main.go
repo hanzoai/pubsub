@@ -470,11 +470,11 @@ func startQuasarHA(s *server.Server, opts *server.Options, ms *mgmt.Server, logg
 		HanzodTokenFile: haTokenFile,
 		Endpoints:       endpoints,
 		StoreTLS:        storeTLS,
-		RequireStorePQ: envBool("PUBSUB_HA_STORE_REQUIRE_PQ", false),
-		StrictPurePQ:   strictPQ,
-		LeaseKey:       strings.TrimSpace(os.Getenv("PUBSUB_HA_LEASE_KEY")),
-		Self:           ha.Member{ID: nodeID, Addr: nodeAddr},
-		Peers:          quasarha.ParsePeers(os.Getenv("PUBSUB_HA_PEERS")),
+		RequireStorePQ:  envBool("PUBSUB_HA_STORE_REQUIRE_PQ", false),
+		StrictPurePQ:    strictPQ,
+		LeaseKey:        strings.TrimSpace(os.Getenv("PUBSUB_HA_LEASE_KEY")),
+		Self:            ha.Member{ID: nodeID, Addr: nodeAddr},
+		Peers:           quasarha.ParsePeers(os.Getenv("PUBSUB_HA_PEERS")),
 		ProbeHealth: func(_ context.Context, m ha.Member) bool {
 			if m.ID == nodeID {
 				return s.ReadyForConnections(50 * time.Millisecond)

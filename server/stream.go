@@ -35,8 +35,8 @@ import (
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/klauspost/compress/s2"
-	"hanzo.ai/pubsub/server/gsl"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/server/gsl"
 )
 
 // StreamConfigRequest is used to create or update a stream.

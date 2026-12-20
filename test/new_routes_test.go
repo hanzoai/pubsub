@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"hanzo.ai/pubsub/logger"
 	"hanzo.ai/pubsub/server"
-	"github.com/nats-io/nats.go"
 )
 
 func runNewRouteServer(t *testing.T) (*server.Server, *server.Options) {

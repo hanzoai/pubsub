@@ -37,9 +37,9 @@ import (
 
 	crand "crypto/rand"
 
-	"hanzo.ai/pubsub/server/gsl"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/server/gsl"
 )
 
 // IMPORTANT: Tests in this file are not executed when running with the -race flag.

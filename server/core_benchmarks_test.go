@@ -25,8 +25,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/internal/fastrand"
 	"github.com/nats-io/nats.go"
+	"hanzo.ai/pubsub/internal/fastrand"
 )
 
 func BenchmarkCoreRequestReply(b *testing.B) {

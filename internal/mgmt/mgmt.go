@@ -22,12 +22,12 @@ import (
 	"sync"
 	"time"
 
+	"hanzo.ai/pubsub-go"
+	"hanzo.ai/pubsub-go/jetstream"
 	"hanzo.ai/pubsub/internal/consensus"
 	"hanzo.ai/pubsub/internal/store"
 	"hanzo.ai/pubsub/quasarha"
 	"hanzo.ai/pubsub/server"
-	"hanzo.ai/pubsub-go"
-	"hanzo.ai/pubsub-go/jetstream"
 	"lux.network/zap"
 )
 
@@ -41,10 +41,10 @@ const (
 	OpHealthCheck   uint16 = 0x06
 
 	// Quasar PQ consensus opcodes (0x10 range)
-	OpQuasarSubmit  uint16 = 0x10
-	OpQuasarStatus  uint16 = 0x11
-	OpQuasarVerify  uint16 = 0x12
-	OpQuasarRotate  uint16 = 0x13
+	OpQuasarSubmit uint16 = 0x10
+	OpQuasarStatus uint16 = 0x11
+	OpQuasarVerify uint16 = 0x12
+	OpQuasarRotate uint16 = 0x13
 )
 
 // ZAP object field offsets for requests.
@@ -65,12 +65,12 @@ const (
 	FieldData    = 16
 
 	// Quasar fields: op_type at offset 16 (uint8), hash at offset 24 (text)
-	FieldOpType    = 16
-	FieldHash      = 24
+	FieldOpType = 16
+	FieldHash   = 24
 
 	// Object sizes
-	RequestSize  = 24
-	ResponseSize = 64
+	RequestSize   = 24
+	ResponseSize  = 64
 	QuasarReqSize = 40
 )
 
@@ -126,7 +126,7 @@ type Server struct {
 
 	quasar    *consensus.Quasar // nil when PQ consensus disabled
 	quasarCfg *consensus.Config
-	store     *store.Store     // nil when zapdb store disabled
+	store     *store.Store // nil when zapdb store disabled
 	storeCfg  *store.Config
 	httpToken string // bearer token for HTTP auth
 	zapSecret []byte // shared secret for ZAP HMAC auth

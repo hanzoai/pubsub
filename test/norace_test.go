@@ -30,9 +30,9 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/server"
 )
 
 // IMPORTANT: Tests in this file are not executed when running with the -race flag.

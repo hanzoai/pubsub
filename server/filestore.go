@@ -42,16 +42,16 @@ import (
 	"time"
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
-	"github.com/klauspost/compress/s2"
 	"github.com/hanzos3/highwayhash"
+	"github.com/klauspost/compress/s2"
+	"golang.org/x/crypto/chacha20"
+	"golang.org/x/crypto/chacha20poly1305"
 	"hanzo.ai/pubsub/server/ats"
 	"hanzo.ai/pubsub/server/avl"
 	"hanzo.ai/pubsub/server/elastic"
 	"hanzo.ai/pubsub/server/gsl"
 	"hanzo.ai/pubsub/server/stree"
 	"hanzo.ai/pubsub/server/thw"
-	"golang.org/x/crypto/chacha20"
-	"golang.org/x/crypto/chacha20poly1305"
 )
 
 type FileStoreConfig struct {

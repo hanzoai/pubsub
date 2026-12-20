@@ -31,11 +31,11 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/logger"
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/logger"
+	"hanzo.ai/pubsub/server"
 )
 
 func createLeafConn(t tLogger, host string, port int) net.Conn {

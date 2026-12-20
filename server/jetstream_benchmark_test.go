@@ -31,8 +31,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/internal/fastrand"
 	"github.com/nats-io/nats.go"
+	"hanzo.ai/pubsub/internal/fastrand"
 )
 
 func BenchmarkJetStreamConsume(b *testing.B) {

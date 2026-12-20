@@ -31,9 +31,9 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/internal/ldap"
 	"github.com/nats-io/nkeys"
 	"golang.org/x/crypto/bcrypt"
+	"hanzo.ai/pubsub/internal/ldap"
 )
 
 // Authentication is an interface for implementing authentication

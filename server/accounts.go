@@ -34,9 +34,9 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/internal/fastrand"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/internal/fastrand"
 )
 
 // For backwards compatibility with NATS < 2.0, users who are not explicitly defined into an

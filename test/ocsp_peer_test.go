@@ -27,10 +27,10 @@ import (
 	"testing"
 	"time"
 
-	. "hanzo.ai/pubsub/internal/ocsp"
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/crypto/ocsp"
+	. "hanzo.ai/pubsub/internal/ocsp"
+	"hanzo.ai/pubsub/server"
 )
 
 func NewOCSPResponderRootCA(t *testing.T) *http.Server {

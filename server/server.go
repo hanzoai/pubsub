@@ -47,9 +47,9 @@ import (
 
 	"github.com/klauspost/compress/s2"
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/logger"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-io/nuid"
+	"hanzo.ai/pubsub/logger"
 )
 
 const (

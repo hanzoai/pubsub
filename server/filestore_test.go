@@ -45,11 +45,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/s2"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 	"hanzo.ai/pubsub/server/ats"
 	"hanzo.ai/pubsub/server/avl"
 	"hanzo.ai/pubsub/server/gsl"
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nuid"
 )
 
 func testFileStoreAllPermutations(t *testing.T, fn func(t *testing.T, fcfg FileStoreConfig)) {

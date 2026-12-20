@@ -21,8 +21,8 @@ import (
 	"sync"
 	"testing"
 
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
+	"hanzo.ai/pubsub/server"
 )
 
 // IMPORTANT: Tests in this file are not executed when running with the -race flag.

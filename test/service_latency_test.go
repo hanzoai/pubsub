@@ -27,9 +27,9 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
+	"hanzo.ai/pubsub/server"
 )
 
 // Used to setup superclusters for tests.

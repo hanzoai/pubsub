@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/server"
 	"github.com/nats-io/nats.go"
+	"hanzo.ai/pubsub/server"
 )
 
 func TestAccountCycleService(t *testing.T) {

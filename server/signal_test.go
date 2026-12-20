@@ -26,8 +26,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/pubsub/logger"
 	"github.com/nats-io/nats.go"
+	"hanzo.ai/pubsub/logger"
 )
 
 func TestSignalToReOpenLogFile(t *testing.T) {
