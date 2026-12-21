@@ -267,11 +267,16 @@ func main() {
 	s.WaitForShutdown()
 }
 
+// defaultTLSHandshakeFirstFallback allows both TLS-first and standard NATS
+// STARTTLS Pure-PQ mTLS clients to negotiate without ever permitting plaintext
+// (AllowNonTLS remains unconditionally false).
+const defaultTLSHandshakeFirstFallback = 100 * time.Millisecond
+
 // requirePureBrokerTLS covers network clients and routes. An enabled
 // listener with no TLS block must fail before opening a socket.
 func requirePureBrokerTLS(o *server.Options) error {
-	if o.AllowNonTLS || o.TLSHandshakeFirstFallback != 0 || o.Websocket.NoTLS {
-		return fmt.Errorf("strict PubSub TLS forbids plaintext and handshake fallback")
+	if o.AllowNonTLS || o.Websocket.NoTLS {
+		return fmt.Errorf("strict PubSub TLS forbids plaintext")
 	}
 	if len(o.Gateway.Gateways) != 0 || len(o.LeafNode.Remotes) != 0 {
 		return fmt.Errorf("strict PubSub TLS does not support optional gateway or leaf remotes")
@@ -316,6 +321,9 @@ func requirePureBrokerTLS(o *server.Options) error {
 		}
 	}
 	o.TLSHandshakeFirst = true
+	if o.TLSHandshakeFirstFallback <= 0 {
+		o.TLSHandshakeFirstFallback = defaultTLSHandshakeFirstFallback
+	}
 	if o.LeafNode.TLSConfig != nil {
 		o.LeafNode.TLSHandshakeFirst = true
 		o.LeafNode.TLSHandshakeFirstFallback = 0

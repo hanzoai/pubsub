@@ -11,11 +11,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
+	"hanzo.ai/pubsub/quasarha"
 	"hanzo.ai/pubsub/server"
 )
 
@@ -89,7 +92,6 @@ func TestPureBrokerRequiresClientAndRouteTLS(t *testing.T) {
 		"no_route_tls":         {TLSConfig: cfg, Cluster: server.ClusterOpts{Port: 6222}},
 		"outbound_routes_only": {TLSConfig: cfg, RoutesStr: "nats://peer:6222"},
 		"plaintext":            {TLSConfig: cfg, AllowNonTLS: true},
-		"fallback":             {TLSConfig: cfg, TLSHandshakeFirstFallback: 1},
 		"mqtt":                 {TLSConfig: cfg, MQTT: server.MQTTOpts{Port: 1883}},
 		"skip_verify":          {TLSConfig: &tls.Config{Certificates: cfg.Certificates, ClientCAs: cfg.ClientCAs, InsecureSkipVerify: true}},
 		"missing_CA":           {TLSConfig: &tls.Config{Certificates: cfg.Certificates}},
@@ -101,6 +103,9 @@ func TestPureBrokerRequiresClientAndRouteTLS(t *testing.T) {
 	o := &server.Options{TLSConfig: cfg, Cluster: server.ClusterOpts{Port: 6222, TLSConfig: cfg}}
 	if err := o.SetTLSPolicy(requirePureBrokerTLS); err != nil {
 		t.Fatal(err)
+	}
+	if o.TLSHandshakeFirstFallback != defaultTLSHandshakeFirstFallback {
+		t.Fatalf("TLSHandshakeFirstFallback = %v, want %v", o.TLSHandshakeFirstFallback, defaultTLSHandshakeFirstFallback)
 	}
 	for _, tc := range []*tls.Config{o.TLSConfig, o.Cluster.TLSConfig} {
 		if tc.ClientAuth != tls.RequireAndVerifyClientCert || !o.TLSHandshakeFirst || tc.VerifyConnection == nil || len(tc.CurvePreferences) != 1 || tc.CurvePreferences[0] != tls.MLKEM1024 {
@@ -190,5 +195,113 @@ func TestApplyBrokerPurePQPolicy_AutoLoadAndIgnoreLegacyEnv(t *testing.T) {
 	t.Setenv("HANZO_PQ_TLS_DIR", dir)
 	if key := loadStoreEncryptionKey(); len(key) != 32 {
 		t.Fatalf("loadStoreEncryptionKey len = %d, want 32", len(key))
+	}
+}
+
+func TestPureBrokerDualModeSTARTTLSAndTLSFirst(t *testing.T) {
+	dir := t.TempDir()
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-pubsub-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    now,
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, blk := range map[string]*pem.Block{
+		"ca.crt":  {Type: "CERTIFICATE", Bytes: caDER},
+		"tls.crt": {Type: "CERTIFICATE", Bytes: leafDER},
+		"tls.key": {Type: "PRIVATE KEY", Bytes: leafKeyDER},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(blk), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	opts := &server.Options{Host: "127.0.0.1", Port: -1}
+	if err := applyBrokerPurePQPolicy(opts, dir); err != nil {
+		t.Fatalf("applyBrokerPurePQPolicy: %v", err)
+	}
+	srv, err := server.NewServer(opts)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("server not ready")
+	}
+
+	clientTLS, err := quasarha.LoadPQTLSConfig(quasarha.TLSFiles{
+		CertFile:     filepath.Join(dir, "tls.crt"),
+		KeyFile:      filepath.Join(dir, "tls.key"),
+		CAFile:       filepath.Join(dir, "ca.crt"),
+		StrictPurePQ: true,
+	})
+	if err != nil {
+		t.Fatalf("LoadPQTLSConfig: %v", err)
+	}
+	clientTLS.ServerName = "localhost"
+
+	// 1. Standard NATS STARTTLS Pure-PQ mTLS 1.3 client (used by hanzo-cloud, kafka, o11y-agent).
+	nc1, err := nats.Connect(srv.ClientURL(), nats.Secure(clientTLS), nats.Timeout(2*time.Second))
+	if err != nil {
+		t.Fatalf("standard STARTTLS Pure-PQ client failed: %v", err)
+	}
+	if err := nc1.Flush(); err != nil {
+		t.Fatalf("STARTTLS flush: %v", err)
+	}
+	nc1.Close()
+
+	// 2. TLS-First Pure-PQ mTLS 1.3 client.
+	nc2, err := nats.Connect(srv.ClientURL(), nats.TLSHandshakeFirst(), nats.Secure(clientTLS), nats.Timeout(2*time.Second))
+	if err != nil {
+		t.Fatalf("TLS-first Pure-PQ client failed: %v", err)
+	}
+	if err := nc2.Flush(); err != nil {
+		t.Fatalf("TLS-first flush: %v", err)
+	}
+	nc2.Close()
+
+	// 3. Plaintext client MUST still be rejected fail-closed.
+	if nc3, err := nats.Connect(srv.ClientURL(), nats.Timeout(500*time.Millisecond)); err == nil {
+		nc3.Close()
+		t.Fatal("plaintext client unexpectedly connected")
 	}
 }
