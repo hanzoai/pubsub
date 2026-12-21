@@ -13,9 +13,11 @@ import (
 	"sync"
 	"time"
 
+	"hanzo.ai/backoff"
 	nats "hanzo.ai/pubsub-go"
 	"hanzo.ai/pubsub-go/jetstream"
 	"hanzo.ai/pubsub/server"
+	"hanzo.ai/ttl"
 )
 
 // ReplicatorClientPrefix identifies standby replicator connections so the
@@ -35,6 +37,7 @@ type ReplicatorConfig struct {
 	Supervisor   *Supervisor
 	Accounts     []ReplicatorAccount
 	ClientTLS    *tls.Config
+	RemoteOpts   []nats.Option // Optional custom NATS options (e.g. ZT/PQ custom dialer) forwarded to primary connections.
 	SyncInterval time.Duration
 	MaxBatch     int
 	Logger       *slog.Logger
@@ -48,14 +51,16 @@ type StandbyReplicator struct {
 	sup          *Supervisor
 	accounts     []ReplicatorAccount
 	clientTLS    *tls.Config
+	remoteOpts   []nats.Option
 	tlsCache     tls.ClientSessionCache
 	syncInterval time.Duration
 	maxBatch     int
 	logger       *slog.Logger
 
-	mu            sync.Mutex
-	lastSyncedSeq map[string]uint64
-	syncedMsgs    uint64
+	mu             sync.Mutex
+	lastSyncedSeq  map[string]uint64
+	syncedMsgs     uint64
+	ensuredStreams *ttl.Cache[string, struct{}]
 
 	sessMu   sync.Mutex
 	sessions map[string]*replicatorSession
@@ -115,16 +120,18 @@ func NewStandbyReplicator(cfg ReplicatorConfig) *StandbyReplicator {
 		}
 	}
 	return &StandbyReplicator{
-		ns:            cfg.Server,
-		sup:           cfg.Supervisor,
-		accounts:      accounts,
-		clientTLS:     cfg.ClientTLS,
-		tlsCache:      tlsCache,
-		syncInterval:  interval,
-		maxBatch:      maxBatch,
-		logger:        logger,
-		lastSyncedSeq: make(map[string]uint64),
-		sessions:      make(map[string]*replicatorSession),
+		ns:             cfg.Server,
+		sup:            cfg.Supervisor,
+		accounts:       accounts,
+		clientTLS:      cfg.ClientTLS,
+		remoteOpts:     append([]nats.Option(nil), cfg.RemoteOpts...),
+		tlsCache:       tlsCache,
+		syncInterval:   interval,
+		maxBatch:       maxBatch,
+		logger:         logger,
+		lastSyncedSeq:  make(map[string]uint64),
+		ensuredStreams: ttl.New[string, struct{}](2048, 5*time.Minute),
+		sessions:       make(map[string]*replicatorSession),
 	}
 }
 
@@ -149,14 +156,18 @@ func (r *StandbyReplicator) SyncedMessages() uint64 {
 // Run executes the continuous standby replication loop until ctx is canceled.
 func (r *StandbyReplicator) Run(ctx context.Context) {
 	defer r.Close()
-	ticker := time.NewTicker(r.syncInterval)
-	defer ticker.Stop()
+	step := backoff.NewStepper(backoff.Policy{
+		Initial: r.syncInterval,
+		Max:     max(r.syncInterval*8, 30*time.Second),
+		Factor:  2,
+		Jitter:  0.1,
+	})
 	for {
-		select {
-		case <-ctx.Done():
+		if err := step.Sleep(ctx); err != nil {
 			return
-		case <-ticker.C:
-			r.SyncOnce(ctx)
+		}
+		if r.syncOnce(ctx) {
+			step.Reset()
 		}
 	}
 }
@@ -164,13 +175,17 @@ func (r *StandbyReplicator) Run(ctx context.Context) {
 // SyncOnce performs one replication pass if this node is currently a healthy
 // Quasar standby with a known primary address.
 func (r *StandbyReplicator) SyncOnce(ctx context.Context) {
+	r.syncOnce(ctx)
+}
+
+func (r *StandbyReplicator) syncOnce(ctx context.Context) bool {
 	if r.ns == nil || r.sup == nil {
-		return
+		return true
 	}
 	st := r.sup.Status()
 	if st.IsPrimary || st.QuorumDegraded || st.Role != RoleReplica || st.LeaderAddr == "" || st.LeaderID == st.NodeID {
 		r.Close()
-		return
+		return true
 	}
 
 	primaryURL := st.LeaderAddr
@@ -182,16 +197,19 @@ func (r *StandbyReplicator) SyncOnce(ctx context.Context) {
 		}
 	}
 
+	ok := true
 	for _, acc := range r.accounts {
 		if ctx.Err() != nil {
-			return
+			return ok
 		}
 		if err := r.syncAccount(ctx, primaryURL, st.NodeID, acc); err != nil {
+			ok = false
 			r.dropSession(acc.Name)
 			r.logger.Debug("quasarha: standby stream sync warning",
 				"account", acc.Name, "leader", st.LeaderID, "error", err)
 		}
 	}
+	return ok
 }
 
 func (r *StandbyReplicator) dropSession(accountName string) {
@@ -237,6 +255,9 @@ func (r *StandbyReplicator) getSession(primaryURL, nodeID string, acc Replicator
 			tlsCfg.ClientSessionCache = r.tlsCache
 		}
 		remoteOpts = append(remoteOpts, nats.Secure(tlsCfg))
+	}
+	if len(r.remoteOpts) > 0 {
+		remoteOpts = append(remoteOpts, r.remoteOpts...)
 	}
 
 	remoteNC, err := nats.Connect(primaryURL, remoteOpts...)
@@ -332,6 +353,9 @@ func (r *StandbyReplicator) syncStream(
 	}
 
 	key := accountName + "/" + name
+	if r.ensuredStreams != nil {
+		r.ensuredStreams.Set(key, struct{}{})
+	}
 	r.mu.Lock()
 	cursor := r.lastSyncedSeq[key]
 	r.mu.Unlock()

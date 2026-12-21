@@ -104,6 +104,8 @@ require (
 	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af // indirect
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
+	hanzo.ai/backoff v0.1.0 // indirect
+	hanzo.ai/ttl v0.1.0 // indirect
 	lux.network/accel v1.3.4 // indirect
 	lux.network/constants v1.6.7 // indirect
 	lux.network/corona v0.10.8 // indirect
