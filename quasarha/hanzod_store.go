@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hanzo.ai/ha/kine"
@@ -50,9 +52,17 @@ type HanzodStore struct {
 	tokenFile string
 	timeout   time.Duration
 	client    *http.Client
+	useZAP    bool
+	zapTLS    *tls.Config
+	nodeID    string
 
-	mu  sync.Mutex
-	idx int
+	mu     sync.Mutex
+	idx    int
+	corrID atomic.Uint32
+
+	connMu      sync.Mutex
+	zapConn     net.Conn
+	zapConnAddr string
 }
 
 // IsHanzodEndpoint reports whether ep targets hanzod's native HTTP HA API
@@ -62,6 +72,9 @@ func IsHanzodEndpoint(ep string) bool {
 	if trimmed == "" {
 		return false
 	}
+	if isZAPEndpoint(trimmed) {
+		return true
+	}
 	if !strings.Contains(trimmed, "://") {
 		trimmed = "http://" + trimmed
 	}
@@ -69,7 +82,7 @@ func IsHanzodEndpoint(ep string) bool {
 	if err != nil {
 		return false
 	}
-	if u.Port() == "3690" {
+	if u.Port() == "3690" || u.Port() == "9182" {
 		return true
 	}
 	return strings.HasPrefix(u.Path, "/v1/ha")
@@ -77,10 +90,16 @@ func IsHanzodEndpoint(ep string) bool {
 
 // NewHanzodStore constructs a HanzodStore enforcing PQ TLS policy when required.
 func NewHanzodStore(cfg HanzodStoreConfig) (*HanzodStore, error) {
+	useZAP := false
 	var eps []string
 	for _, raw := range cfg.Endpoints {
 		ep := strings.TrimSpace(raw)
 		if ep == "" {
+			continue
+		}
+		if isZAPEndpoint(ep) {
+			useZAP = true
+			eps = append(eps, normalizeZAPEndpoint(ep))
 			continue
 		}
 		if !strings.Contains(ep, "://") {
@@ -94,6 +113,9 @@ func NewHanzodStore(cfg HanzodStoreConfig) (*HanzodStore, error) {
 	if len(eps) == 0 {
 		return nil, fmt.Errorf("%w: hanzod endpoints are required", lease.ErrInvalidConfig)
 	}
+	if useZAP && cfg.TLSConfig == nil {
+		return nil, kine.ErrPQConfigRequired
+	}
 	if cfg.RequirePQ && cfg.TLSConfig == nil && cfg.HTTPClient == nil {
 		return nil, kine.ErrPQConfigRequired
 	}
@@ -101,8 +123,15 @@ func NewHanzodStore(cfg HanzodStoreConfig) (*HanzodStore, error) {
 	if timeout <= 0 {
 		timeout = defaultHanzodRPCTimeout
 	}
+	var zapTLS *tls.Config
+	if useZAP {
+		zapTLS = PurePQTLSConfig(cfg.TLSConfig)
+		if zapTLS.ServerName == "" {
+			zapTLS.ServerName = defaultZAPServerName
+		}
+	}
 	client := cfg.HTTPClient
-	if client == nil {
+	if !useZAP && client == nil {
 		tr := &http.Transport{
 			MaxIdleConns:        8,
 			MaxIdleConnsPerHost: 4,
@@ -127,11 +156,17 @@ func NewHanzodStore(cfg HanzodStoreConfig) (*HanzodStore, error) {
 		tokenFile: strings.TrimSpace(cfg.TokenFile),
 		timeout:   timeout,
 		client:    client,
+		useZAP:    useZAP,
+		zapTLS:    zapTLS,
+		nodeID:    defaultPubSubZAPNodeID(),
 	}, nil
 }
 
-// Close releases idle HTTP connections held by the store.
+// Close releases idle HTTP and persistent Pure-PQ ZAP connections held by the store.
 func (s *HanzodStore) Close() {
+	s.connMu.Lock()
+	s.closeZAPConnLocked()
+	s.connMu.Unlock()
 	if s.client != nil {
 		s.client.CloseIdleConnections()
 	}
@@ -261,6 +296,13 @@ func (s *HanzodStore) doJSON(ctx context.Context, method, path string, payload a
 
 // Get reads the current lease record from hanzod's Quasar backend.
 func (s *HanzodStore) Get(ctx context.Context, key string) (lease.Record, error) {
+	if s.useZAP {
+		_, parsed, err := s.doZAP(ctx, zapOpLeaseGet, zapOpLeaseGetResp, zapEncodeLeaseGetReq(key))
+		if err != nil {
+			return lease.Record{}, err
+		}
+		return decodeHanzodRecord(parsed)
+	}
 	_, parsed, err := s.doJSON(ctx, http.MethodGet, "/v1/ha/leases?key="+url.QueryEscape(key), nil)
 	if err != nil {
 		return lease.Record{}, err
@@ -270,11 +312,24 @@ func (s *HanzodStore) Get(ctx context.Context, key string) (lease.Record, error)
 
 // Create atomically creates key in hanzod's Quasar backend if absent.
 func (s *HanzodStore) Create(ctx context.Context, key string, next lease.WriterLease) (bool, lease.Record, error) {
-	status, parsed, err := s.doJSON(ctx, http.MethodPost, "/v1/ha/leases/create", map[string]any{
-		"key":     key,
-		"service": s.service,
-		"value":   next,
-	})
+	var (
+		status int
+		parsed hanzodLeaseResponse
+		err    error
+	)
+	if s.useZAP {
+		val, merr := json.Marshal(next)
+		if merr != nil {
+			return false, lease.Record{}, merr
+		}
+		status, parsed, err = s.doZAP(ctx, zapOpLeaseCreate, zapOpLeaseCreateResp, zapEncodeLeaseCreateReq(key, s.service, val))
+	} else {
+		status, parsed, err = s.doJSON(ctx, http.MethodPost, "/v1/ha/leases/create", map[string]any{
+			"key":     key,
+			"service": s.service,
+			"value":   next,
+		})
+	}
 	if err != nil {
 		return false, lease.Record{}, err
 	}
@@ -290,12 +345,25 @@ func (s *HanzodStore) Create(ctx context.Context, key string, next lease.WriterL
 
 // CompareAndSwap atomically updates key in hanzod's Quasar backend when ModRev matches.
 func (s *HanzodStore) CompareAndSwap(ctx context.Context, key string, expectedModRev int64, next lease.WriterLease) (bool, lease.Record, error) {
-	status, parsed, err := s.doJSON(ctx, http.MethodPost, "/v1/ha/leases/cas", map[string]any{
-		"key":              key,
-		"service":          s.service,
-		"expected_mod_rev": expectedModRev,
-		"value":            next,
-	})
+	var (
+		status int
+		parsed hanzodLeaseResponse
+		err    error
+	)
+	if s.useZAP {
+		val, merr := json.Marshal(next)
+		if merr != nil {
+			return false, lease.Record{}, merr
+		}
+		status, parsed, err = s.doZAP(ctx, zapOpLeaseCAS, zapOpLeaseCASResp, zapEncodeLeaseCASReq(key, expectedModRev, s.service, val))
+	} else {
+		status, parsed, err = s.doJSON(ctx, http.MethodPost, "/v1/ha/leases/cas", map[string]any{
+			"key":              key,
+			"service":          s.service,
+			"expected_mod_rev": expectedModRev,
+			"value":            next,
+		})
+	}
 	if err != nil {
 		return false, lease.Record{}, err
 	}
