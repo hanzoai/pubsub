@@ -1632,6 +1632,69 @@ func closedStateForErr(err error) ClosedState {
 	return ReadError
 }
 
+// supportsWritev reports whether nc natively supports scatter/gather writes in
+// (*net.Buffers).WriteTo. Connections that do not (notably *tls.Conn and
+// net.Pipe in-process connections) fall back to one nc.Write per slice.
+func supportsWritev(nc net.Conn) bool {
+	switch nc.(type) {
+	case *net.TCPConn, *net.UnixConn, *net.UDPConn, *net.IPConn:
+		return true
+	default:
+		return false
+	}
+}
+
+// coalesceBuffers packs adjacent small slices in wnb into pooled 64 KiB
+// buffers in place so non-writev connections (TLS / in-process pipes) emit
+// fewer TLS records and syscalls. Consumed input slices are returned to nbPool.
+func coalesceBuffers(wnb net.Buffers) net.Buffers {
+	origLen := len(wnb)
+	if origLen <= 1 {
+		return wnb
+	}
+	canMerge := false
+	for i := 0; i < origLen-1; i++ {
+		if len(wnb[i])+len(wnb[i+1]) <= nbPoolSizeLarge {
+			canMerge = true
+			break
+		}
+	}
+	if !canMerge {
+		return wnb
+	}
+	out := wnb[:0]
+	var cur []byte
+	for _, b := range wnb {
+		if len(b) == 0 {
+			nbPoolPut(b)
+			continue
+		}
+		if cur != nil {
+			if len(cur)+len(b) <= cap(cur) {
+				cur = append(cur, b...)
+				nbPoolPut(b)
+				continue
+			}
+			out = append(out, cur)
+			cur = nil
+		}
+		if len(b) <= nbPoolSizeLarge/2 {
+			cur = nbPoolGet(nbPoolSizeLarge)
+			cur = append(cur, b...)
+			nbPoolPut(b)
+		} else {
+			out = append(out, b)
+		}
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	for i := len(out); i < origLen; i++ {
+		wnb[i] = nil
+	}
+	return out
+}
+
 // collapsePtoNB will either returned framed WebSocket buffers or it will
 // return a reference to c.out.nb.
 func (c *client) collapsePtoNB() (net.Buffers, int64) {
@@ -1739,6 +1802,9 @@ func (c *client) flushOutbound() bool {
 	// referenced in c.out.nb (which can be modified in queueOutboud() while
 	// the lock is released).
 	c.out.wnb = append(c.out.wnb, collapsed...)
+	if cw == nil && len(c.out.wnb) > 1 && !supportsWritev(nc) {
+		c.out.wnb = coalesceBuffers(c.out.wnb)
+	}
 	var _orig [nbMaxVectorSize][]byte
 	orig := append(_orig[:0], c.out.wnb...)
 
@@ -2510,9 +2576,19 @@ func (c *client) queueOutbound(data []byte) {
 
 	// Now we can push the rest of the data into new []bytes from the pool
 	// in fixed size chunks. This ensures we don't go over the capacity of any
-	// of the buffers and end up reallocating.
+	// of the buffers and end up reallocating. When data is already queued,
+	// step up chunk sizes (512B -> 4KB -> 64KB) to reduce pool churn and
+	// per-chunk TLS/pipe writes under burst while keeping idle connections small.
 	for len(toBuffer) > 0 {
-		new := nbPoolGet(len(toBuffer))
+		sz := len(toBuffer)
+		if queued := len(c.out.nb); queued > 0 {
+			if queued >= 2 && sz < nbPoolSizeLarge {
+				sz = nbPoolSizeLarge
+			} else if sz < nbPoolSizeMedium {
+				sz = nbPoolSizeMedium
+			}
+		}
+		new := nbPoolGet(sz)
 		n := copy(new[:cap(new)], toBuffer)
 		c.out.nb = append(c.out.nb, new[:n])
 		toBuffer = toBuffer[n:]

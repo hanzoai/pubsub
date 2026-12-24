@@ -8297,17 +8297,34 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 
 	// Check last access time. If we think the block still has read interest
 	// then we will weaken the pointer but otherwise try to hold onto it.
-	if ts := ats.AccessTime(); ts < mb.llts || (ts-mb.llts) <= int64(mb.cexp) {
+	ts := ats.AccessTime()
+	if ts < mb.llts || (ts-mb.llts) <= int64(mb.cexp) {
 		if weakenCache {
 			mb.cache = nil
 			mb.ecache.Weaken()
 		}
-		mb.resetCacheExpireTimer(0)
+		if mb.ctmr == nil {
+			mb.resetCacheExpireTimer(0)
+		}
+		return nil, mb.werr
+	}
+
+	// If writes are active (e.g. write-only Raft WAL blocks where mb.llts is 0),
+	// keep the write cache alive without resetting the expiration timer on every
+	// single flush; the existing timer will re-check activity when it fires.
+	mb.cache.nra = false
+	if ts < mb.lwts || (ts-mb.lwts) <= int64(mb.cexp) {
+		if weakenCache {
+			mb.cache = nil
+			mb.ecache.Weaken()
+		}
+		if mb.ctmr == nil {
+			mb.resetCacheExpireTimer(0)
+		}
 		return nil, mb.werr
 	}
 
 	// If not, we'll just drop the cache altogether & recycle the buffer.
-	mb.cache.nra = false
 	mb.tryExpireCacheLocked()
 	return nil, mb.werr
 }
