@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 )
 
@@ -29,7 +28,8 @@ const (
 )
 
 // HanzodStoreConfig configures a native hanzod Quasar HA lease.Store backed by
-// hanzod's `/v1/ha/leases` API (zero etcd/kine :2379 side-channel).
+// hanzod's Pure-PQ binary ZAP (:9182, opcodes 0x40-0x45) or `/v1/ha/leases`
+// HTTP API (zero gRPC, zero etcd/kine).
 type HanzodStoreConfig struct {
 	Endpoints    []string
 	Service      string
@@ -43,8 +43,8 @@ type HanzodStoreConfig struct {
 }
 
 // HanzodStore implements hanzo.ai/ha/lease.Store directly against hanzod's
-// Quasar HA `/v1/ha/leases` endpoints, so leader transitions commit to hanzod's
-// StateLedger (`ha.pubsub`) without touching kine :2379.
+// Quasar HA binary ZAP (:9182) or `/v1/ha/leases` HTTP endpoints, committing
+// leader transitions to hanzod's StateLedger (`ha.pubsub`) with zero gRPC.
 type HanzodStore struct {
 	endpoints []string
 	service   string
@@ -65,8 +65,8 @@ type HanzodStore struct {
 	zapConnAddr string
 }
 
-// IsHanzodEndpoint reports whether ep targets hanzod's native HTTP HA API
-// (`:3690` or a `/v1/ha` path) rather than a legacy kine/etcd `:2379` endpoint.
+// IsHanzodEndpoint reports whether ep targets hanzod's native Pure-PQ binary
+// ZAP (:9182) or HTTP HA API (`:3690` or `/v1/ha`).
 func IsHanzodEndpoint(ep string) bool {
 	trimmed := strings.TrimSpace(ep)
 	if trimmed == "" {
@@ -114,10 +114,10 @@ func NewHanzodStore(cfg HanzodStoreConfig) (*HanzodStore, error) {
 		return nil, fmt.Errorf("%w: hanzod endpoints are required", lease.ErrInvalidConfig)
 	}
 	if useZAP && cfg.TLSConfig == nil {
-		return nil, kine.ErrPQConfigRequired
+		return nil, ErrPQConfigRequired
 	}
 	if cfg.RequirePQ && cfg.TLSConfig == nil && cfg.HTTPClient == nil {
-		return nil, kine.ErrPQConfigRequired
+		return nil, ErrPQConfigRequired
 	}
 	timeout := cfg.RPCTimeout
 	if timeout <= 0 {

@@ -17,10 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
-
 	"hanzo.ai/ha"
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	haquasar "hanzo.ai/ha/quasarha"
 )
@@ -38,8 +35,6 @@ const (
 	defaultLeaseTTL          = 15 * time.Second
 	defaultRenewInterval     = 4 * time.Second
 	defaultReconcileInterval = 1 * time.Second
-	defaultKeepAliveTime     = 10 * time.Second
-	defaultKeepAliveTimeout  = 2 * time.Second
 )
 
 var (
@@ -63,53 +58,6 @@ const (
 	RoleDemoted Role = "demoted"
 )
 
-// KineStoreConfig configures a hanzo.ai/ha/kine.Store with optional strict
-// pure-PQ TLS 1.3 (ML-KEM-1024 + ML-DSA).
-type KineStoreConfig struct {
-	Endpoints    []string
-	DialTimeout  time.Duration
-	RPCTimeout   time.Duration
-	TLSConfig    *tls.Config
-	RequirePQ    bool
-	StrictPurePQ bool
-	Dial         func(endpoints []string, dialTimeout time.Duration) (kine.KVClient, error)
-}
-
-// NewKineStore constructs a hanzo.ai/ha/kine.Store enforcing PQ TLS policy.
-// When StrictPurePQ is enabled and TLSConfig is non-nil (and Dial is nil), it
-// dials kine/etcd endpoints using PurePQTLSConfig (TLS 1.3 + ML-KEM-1024 +
-// ML-DSA). When RequirePQ is enabled without TLSConfig or custom Dial, it
-// fails closed with kine.ErrPQConfigRequired.
-func NewKineStore(cfg KineStoreConfig) (*kine.Store, error) {
-	if cfg.RequirePQ && cfg.TLSConfig == nil && cfg.Dial == nil {
-		return nil, kine.ErrPQConfigRequired
-	}
-	kineCfg := kine.Config{
-		Endpoints:   cfg.Endpoints,
-		DialTimeout: cfg.DialTimeout,
-		RPCTimeout:  cfg.RPCTimeout,
-		RequirePQ:   cfg.RequirePQ,
-		Dial:        cfg.Dial,
-	}
-	if cfg.TLSConfig != nil {
-		pureTLS := PurePQTLSConfig(cfg.TLSConfig)
-		kineCfg.TLSConfig = pureTLS
-		if kineCfg.Dial == nil {
-			kineCfg.Dial = func(endpoints []string, dt time.Duration) (kine.KVClient, error) {
-				return clientv3.New(clientv3.Config{
-					Endpoints:            endpoints,
-					DialTimeout:          dt,
-					DialKeepAliveTime:    defaultKeepAliveTime,
-					DialKeepAliveTimeout: defaultKeepAliveTimeout,
-					PermitWithoutStream:  true,
-					TLS:                  pureTLS.Clone(),
-				})
-			}
-		}
-	}
-	return kine.NewStore(kineCfg), nil
-}
-
 // Status is the concurrency-safe snapshot returned by Status() and the HTTP
 // /primary, /replica, and /healthz probe endpoints.
 type Status struct {
@@ -132,10 +80,9 @@ type Status struct {
 // SupervisorConfig configures a unified Quasar HA Supervisor for Hanzo PubSub.
 type SupervisorConfig struct {
 	// Store optionally supplies a lease.Store directly (e.g. *HanzodStore,
-	// *kine.Store, *lease.QuorumStore, or *lease.MemoryStore). When nil,
-	// HanzodEndpoints is preferred (native hanzod /v1/ha/leases); Endpoints
-	// targeting :3690 or /v1/ha also route to HanzodStore, while legacy :2379
-	// endpoints fall back to *kine.Store.
+	// *lease.QuorumStore, or *lease.MemoryStore). When nil, HanzodEndpoints
+	// (falling back to Endpoints) connects via HanzodStore over native Pure-PQ
+	// binary ZAP (:9182) or hanzod HTTP (/v1/ha/leases) with zero gRPC.
 	Store           lease.Store
 	HanzodEndpoints []string
 	HanzodToken     string
@@ -173,7 +120,6 @@ type SupervisorConfig struct {
 type Supervisor struct {
 	elector           *lease.Elector
 	store             lease.Store
-	ownedKine         *kine.Store
 	ownedHanzod       *HanzodStore
 	leaseKey          string
 	self              ha.Member
@@ -202,44 +148,29 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 	}
 
 	store := cfg.Store
-	var ownedKine *kine.Store
 	var ownedHanzod *HanzodStore
 	if store == nil {
 		hanzodEps := cfg.HanzodEndpoints
-		if len(hanzodEps) == 0 && len(cfg.Endpoints) > 0 && IsHanzodEndpoint(cfg.Endpoints[0]) {
+		if len(hanzodEps) == 0 {
 			hanzodEps = cfg.Endpoints
 		}
-		if len(hanzodEps) > 0 {
-			hs, err := NewHanzodStore(HanzodStoreConfig{
-				Endpoints:    hanzodEps,
-				Service:      DefaultService,
-				Token:        cfg.HanzodToken,
-				TokenFile:    cfg.HanzodTokenFile,
-				TLSConfig:    cfg.StoreTLS,
-				RequirePQ:    cfg.RequireStorePQ,
-				StrictPurePQ: cfg.StrictPurePQ,
-			})
-			if err != nil {
-				return nil, err
-			}
-			store = hs
-			ownedHanzod = hs
-		} else {
-			if len(cfg.Endpoints) == 0 {
-				return nil, fmt.Errorf("%w: store, hanzod endpoints, or kine endpoints are required", lease.ErrInvalidConfig)
-			}
-			ks, err := NewKineStore(KineStoreConfig{
-				Endpoints:    cfg.Endpoints,
-				TLSConfig:    cfg.StoreTLS,
-				RequirePQ:    cfg.RequireStorePQ,
-				StrictPurePQ: cfg.StrictPurePQ,
-			})
-			if err != nil {
-				return nil, err
-			}
-			store = ks
-			ownedKine = ks
+		if len(hanzodEps) == 0 {
+			return nil, fmt.Errorf("%w: store or hanzod ZAP/HTTP endpoints are required", lease.ErrInvalidConfig)
 		}
+		hs, err := NewHanzodStore(HanzodStoreConfig{
+			Endpoints:    hanzodEps,
+			Service:      DefaultService,
+			Token:        cfg.HanzodToken,
+			TokenFile:    cfg.HanzodTokenFile,
+			TLSConfig:    cfg.StoreTLS,
+			RequirePQ:    cfg.RequireStorePQ,
+			StrictPurePQ: cfg.StrictPurePQ,
+		})
+		if err != nil {
+			return nil, err
+		}
+		store = hs
+		ownedHanzod = hs
 	}
 
 	ttl := cfg.LeaseTTL
@@ -265,7 +196,6 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 
 	sup := &Supervisor{
 		store:             store,
-		ownedKine:         ownedKine,
 		ownedHanzod:       ownedHanzod,
 		leaseKey:          leaseKey,
 		self:              cfg.Self,
@@ -307,9 +237,6 @@ func NewSupervisor(cfg SupervisorConfig) (*Supervisor, error) {
 		Now:            nowFn,
 	})
 	if err != nil {
-		if ownedKine != nil {
-			ownedKine.Close()
-		}
 		if ownedHanzod != nil {
 			ownedHanzod.Close()
 		}
@@ -504,7 +431,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 }
 
 // Close gracefully steps down if primary, demotes this node, and closes any
-// kine.Store owned by the Supervisor.
+// HanzodStore owned by the Supervisor.
 func (s *Supervisor) Close() {
 	if s.IsPrimary() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -512,9 +439,6 @@ func (s *Supervisor) Close() {
 		cancel()
 	} else {
 		s.Demote("supervisor closed")
-	}
-	if s.ownedKine != nil {
-		s.ownedKine.Close()
 	}
 	if s.ownedHanzod != nil {
 		s.ownedHanzod.Close()

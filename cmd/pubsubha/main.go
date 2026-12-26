@@ -27,7 +27,7 @@ func main() {
 	var (
 		hanzodEndpoints   = flag.String("hanzod-endpoints", envDefault("HA_ENDPOINTS", envDefault("PUBSUB_HA_HANZOD_ENDPOINTS", envDefault("HANZO_HA_ENDPOINTS", ""))), "comma-separated hanzod /v1/ha endpoints")
 		hanzodTokenFile   = flag.String("hanzod-token-file", envDefault("HA_TOKEN_FILE", envDefault("PUBSUB_HA_HANZOD_TOKEN_FILE", envDefault("HANZO_HA_TOKEN_FILE", ""))), "bearer token file for hanzod /v1/ha/leases")
-		endpoints         = flag.String("endpoints", envDefault("PUBSUB_HA_ENDPOINTS", ""), "comma-separated kine/Quasar endpoints")
+		endpoints         = flag.String("endpoints", envDefault("PUBSUB_HA_ENDPOINTS", ""), "comma-separated hanzod Pure-PQ ZAP (:9182) / Quasar HA endpoints")
 		leaseKey          = flag.String("lease-key", envDefault("PUBSUB_HA_LEASE_KEY", quasarha.DefaultLeaseKey), "HA leader lease key")
 		nodeID            = flag.String("node-id", envDefault("PUBSUB_HA_NODE_ID", host), "stable node ID")
 		nodeAddr          = flag.String("node-addr", envDefault("PUBSUB_HA_NODE_ADDR", ""), "advertised node address")
@@ -37,10 +37,10 @@ func main() {
 		renewInterval     = flag.Duration("renew-interval", envDurationDefault("PUBSUB_HA_RENEW_INTERVAL", 4*time.Second), "leader lease renewal interval")
 		reconcileInterval = flag.Duration("reconcile-interval", envDurationDefault("PUBSUB_HA_RECONCILE_INTERVAL", 1*time.Second), "HA reconciliation interval")
 
-		// Store (kine) PQ TLS options
-		storeCert      = flag.String("store-tls-cert", envDefault("PUBSUB_HA_STORE_TLS_CERT", ""), "kine client TLS certificate PEM")
-		storeKey       = flag.String("store-tls-key", envDefault("PUBSUB_HA_STORE_TLS_KEY", ""), "kine client TLS private key PEM")
-		storeCA        = flag.String("store-tls-ca", envDefault("PUBSUB_HA_STORE_TLS_CA", ""), "kine CA PEM")
+		// Store (Pure-PQ ZAP / hanzod) TLS options
+		storeCert      = flag.String("store-tls-cert", envDefault("PUBSUB_HA_STORE_TLS_CERT", ""), "HA store client TLS certificate PEM")
+		storeKey       = flag.String("store-tls-key", envDefault("PUBSUB_HA_STORE_TLS_KEY", ""), "HA store client TLS private key PEM")
+		storeCA        = flag.String("store-tls-ca", envDefault("PUBSUB_HA_STORE_TLS_CA", ""), "HA store CA PEM")
 		storeRequirePQ = flag.Bool("store-require-pq", envBoolDefault("PUBSUB_HA_STORE_REQUIRE_PQ", false), "fail closed if store TLS is not configured")
 
 		// Pure-PQ TLS listener/proxy options

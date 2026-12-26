@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -48,15 +49,27 @@ const (
 
 func isZAPEndpoint(ep string) bool {
 	s := strings.ToLower(strings.TrimSpace(ep))
+	if s == "" {
+		return false
+	}
 	if strings.HasPrefix(s, "zap+pq://") || strings.HasPrefix(s, "zap+purepq://") || strings.HasPrefix(s, "zap://") {
 		return true
 	}
-	if !strings.Contains(s, "://") {
-		if _, port, err := net.SplitHostPort(s); err == nil && port == "9182" {
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		if u, err := url.Parse(s); err == nil && u.Port() == "9182" {
 			return true
 		}
+		return false
 	}
-	return false
+	// Bare host:port (no HTTP scheme) routes over native Pure-PQ binary ZAP (:9182),
+	// except explicit hanzod HTTP (:3690) or /v1/ha paths.
+	if strings.Contains(s, "/v1/ha") {
+		return false
+	}
+	if _, port, err := net.SplitHostPort(s); err == nil && port == "3690" {
+		return false
+	}
+	return true
 }
 
 func normalizeZAPEndpoint(raw string) string {

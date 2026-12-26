@@ -107,7 +107,7 @@ Quasar PQ Consensus (env):
 
 Quasar HA (env):
     PUBSUB_HA_ENABLED                Enable unified Quasar HA supervisor (default: false)
-    PUBSUB_HA_ENDPOINTS              Comma-separated kine/Quasar endpoints
+    PUBSUB_HA_ENDPOINTS              Comma-separated hanzod Pure-PQ ZAP (:9182) / Quasar HA endpoints
     PUBSUB_HA_LEASE_KEY              HA leader lease key (default: /hanzo/ha/pubsub/leader)
     PUBSUB_HA_PROBE_ADDR             HTTP probe address (/primary, /replica, /healthz; default: :8223)
 

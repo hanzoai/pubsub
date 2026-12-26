@@ -40,6 +40,11 @@ var (
 	// ErrMissingCertificates is returned when a TLS listener or proxy is
 	// constructed without any server certificate or GetCertificate callback.
 	ErrMissingCertificates = errors.New("quasarha: TLS certificate or GetCertificate required")
+
+	// ErrPQConfigRequired is returned fail-closed when Pure-PQ mTLS 1.3
+	// configuration is required (e.g. native binary ZAP or RequirePQ=true)
+	// but no TLSConfig was provided.
+	ErrPQConfigRequired = errors.New("quasarha: post-quantum TLS configuration is required (fail-closed)")
 )
 
 // IsAllowedPQCurve reports whether id is an allowed post-quantum TLS 1.3 key

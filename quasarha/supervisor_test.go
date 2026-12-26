@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"hanzo.ai/ha"
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	haquasar "hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
@@ -340,32 +339,40 @@ func TestSupervisorFailClosedDemotionOnQuorumLoss(t *testing.T) {
 	}
 }
 
-func TestNewKineStoreRequiresPQFailClosed(t *testing.T) {
-	_, err := NewKineStore(KineStoreConfig{
-		Endpoints:    []string{"127.0.0.1:2379"},
-		RequirePQ:    true,
-		StrictPurePQ: true,
-	})
-	if !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("expected kine.ErrPQConfigRequired when RequirePQ=true and TLSConfig=nil, got %v", err)
+func TestSupervisorZAPEndpointsRequirePQFailClosed(t *testing.T) {
+	// Bare/ZAP endpoints without Pure-PQ TLS MUST fail closed with ErrPQConfigRequired.
+	for _, ep := range []string{"zap+pq://127.0.0.1:9182", "127.0.0.1:9182", "127.0.0.1:2379"} {
+		_, err := NewSupervisor(SupervisorConfig{
+			Endpoints:      []string{ep},
+			Self:           ha.Member{ID: "pubsub-1", Addr: "127.0.0.1:4222"},
+			RequireStorePQ: true,
+			StrictPurePQ:   true,
+		})
+		if !errors.Is(err, ErrPQConfigRequired) {
+			t.Fatalf("endpoint %q: expected ErrPQConfigRequired when StoreTLS=nil, got %v", ep, err)
+		}
 	}
 
-	// Non-nil Pure-PQ TLSConfig succeeds cleanly.
+	// Non-nil Pure-PQ TLSConfig succeeds cleanly and routes over native binary ZAP (:9182).
 	pki := newMLDSA65PKI(t)
-	ks, err := NewKineStore(KineStoreConfig{
-		Endpoints: []string{"127.0.0.1:2379"},
-		TLSConfig: &tls.Config{
+	sup, err := NewSupervisor(SupervisorConfig{
+		Endpoints: []string{"127.0.0.1:9182"},
+		Self:      ha.Member{ID: "pubsub-1", Addr: "127.0.0.1:4222"},
+		StoreTLS: &tls.Config{
 			Certificates: []tls.Certificate{pki.clientCert},
 			RootCAs:      pki.caPool,
 			ServerName:   "localhost",
 		},
-		RequirePQ:    true,
-		StrictPurePQ: true,
+		RequireStorePQ: true,
+		StrictPurePQ:   true,
 	})
 	if err != nil {
-		t.Fatalf("NewKineStore with Pure-PQ TLS failed: %v", err)
+		t.Fatalf("NewSupervisor with Pure-PQ ZAP TLS failed: %v", err)
 	}
-	ks.Close()
+	if sup.ownedHanzod == nil || !sup.ownedHanzod.useZAP {
+		t.Fatalf("expected Supervisor to own a native Pure-PQ binary ZAP HanzodStore")
+	}
+	sup.Close()
 }
 
 func TestSupervisorServeProbesOverPurePQTLS(t *testing.T) {

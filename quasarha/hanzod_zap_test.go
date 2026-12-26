@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 )
 
@@ -177,8 +176,8 @@ func TestHanzodStoreZAPFailClosedWithoutTLS(t *testing.T) {
 	_, err := NewHanzodStore(HanzodStoreConfig{
 		Endpoints: []string{"zap+pq://127.0.0.1:9182"},
 	})
-	if !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("got err=%v, want %v", err, kine.ErrPQConfigRequired)
+	if !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("got err=%v, want %v", err, ErrPQConfigRequired)
 	}
 }
 

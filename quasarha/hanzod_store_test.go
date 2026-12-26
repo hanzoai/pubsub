@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"hanzo.ai/ha"
-	"hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 )
 
@@ -127,7 +126,10 @@ func TestIsHanzodEndpoint(t *testing.T) {
 		t.Fatal("expected /v1/ha path to be detected as hanzod endpoint")
 	}
 	if IsHanzodEndpoint("http://127.0.0.1:2379") {
-		t.Fatal("did not expect :2379 to be detected as hanzod endpoint")
+		t.Fatal("did not expect plain http://...:2379 to be detected as hanzod HTTP endpoint")
+	}
+	if !IsHanzodEndpoint("127.0.0.1:2379") || normalizeZAPEndpoint("127.0.0.1:2379") != "127.0.0.1:9182" {
+		t.Fatal("expected bare legacy :2379 endpoint to normalize to native ZAP :9182")
 	}
 }
 
@@ -136,8 +138,8 @@ func TestHanzodStoreRequirePQFailClosed(t *testing.T) {
 		Endpoints: []string{"https://127.0.0.1:3690"},
 		RequirePQ: true,
 	})
-	if !errors.Is(err, kine.ErrPQConfigRequired) {
-		t.Fatalf("got err=%v, want %v", err, kine.ErrPQConfigRequired)
+	if !errors.Is(err, ErrPQConfigRequired) {
+		t.Fatalf("got err=%v, want %v", err, ErrPQConfigRequired)
 	}
 }
 
